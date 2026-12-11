@@ -31,7 +31,8 @@ class AIProvider(StrEnum):
 
 def default_config_path() -> Path:
     """Default config path, respecting snap confinement."""
-    if snap_data := os.environ.get("SNAP_USER_DATA"):
+    # only our own snap: other snaps (e.g. uv) running startriage also set SNAP_USER_DATA
+    if os.environ.get("SNAP_NAME") == "startriage" and (snap_data := os.environ.get("SNAP_USER_DATA")):
         return Path(snap_data) / ".config" / "startriage.toml"
     return Path("~/.config/startriage.toml")
 
