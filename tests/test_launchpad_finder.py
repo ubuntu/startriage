@@ -11,7 +11,7 @@ from launchpadlib.launchpad import Launchpad
 
 from startriage.config import TeamConfig
 from startriage.source import FetchMode, TaskFilterOptions
-from startriage.sources.launchpad.finder import _fetch_last_activity, fetch_bugs
+from startriage.sources.launchpad.finder import _fetch_last_activity, _wanted, fetch_bugs
 
 D0, D1, D2 = (datetime(2026, 10, day, tzinfo=timezone.utc) for day in (1, 2, 3))
 FIXED = "This bug was fixed in the package cacti - 1.2.31+ds1-3ubuntu2\n\n---------------\ncacti (...) ..."
@@ -101,3 +101,24 @@ def test_triage_omits_bug_with_only_ignored_activity():
     )
 
     assert result.tasks == []
+
+
+@pytest.mark.parametrize(
+    "src, tags, direct, expected",
+    [
+        ("linux", ["apparmor"], False, True),
+        ("linux", ["kernel"], False, False),
+        ("linux", ["kernel"], True, True),
+        ("openssh", [], False, True),
+        ("ignored", ["apparmor"], True, False),
+    ],
+)
+def test_package_tag_filter(src, tags, direct, expected):
+    team = TeamConfig(
+        lp_team="t",
+        lp_todo_tag="todo",
+        lp_ignore_packages=["ignored"],
+        lp_package_tags={"linux": ["apparmor", "aa"]},
+    )
+    lp_task = SimpleNamespace(bug=SimpleNamespace(tags=tags))
+    assert _wanted(team, src, lp_task, direct) is expected

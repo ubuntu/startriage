@@ -193,6 +193,9 @@ class TeamConfig(BaseModel):
     lp_discuss_tag: str | None = None
     lp_freezer_tag: str | None = None
     lp_ignore_packages: list[str] = []
+    # source package -> tags; like a Launchpad subscription filter, only bugs of that package
+    # carrying any of the tags are triaged (direct bug subscriptions are always kept)
+    lp_package_tags: dict[str, list[str]] = {}
     discourse_categories: list[str] = []
     discourse_triage_categories: list[str] = []
     github_todo_labels: list[str] | None = None  # overridden by github_repos[*].todo_labels
