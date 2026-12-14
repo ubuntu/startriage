@@ -234,14 +234,16 @@ class GithubTriage(TriageResult):
 
 
 def _last_actor_ours(item: Issue | PullRequest, team_members: set[str] | None) -> bool | None:
-    """Whether the last word, the latest comment or else the opening post, is from the team.
+    """Whether the team had the last word, the latest comment or else the opening post.
 
+    The item's author never counts as the team, even if a member: a member's new item or reply
+    to a review still needs the rest of the team. Only another member's comment counts as ours.
     None if unknown: no team members, or a deleted user.
     """
     last = item.latest_comment_author or item.author
     if team_members is None or last is None:
         return None
-    return last in team_members
+    return last != item.author and last in team_members
 
 
 def _apply_update_filter(

@@ -81,7 +81,7 @@ github_repos = [
 ]
 github_todo_labels = ["desktop-todo"]
 github_ignore_labels = ["triage-ignore"]
-github_team = "canonical/ubuntu-desktop" # members count as "ours" for --update
+github_team = "canonical/ubuntu-desktop" # replies by members (not the author) are "ours"
 proposed_migration_teams = ["ubuntu-desktop"]
 ```
 
