@@ -22,6 +22,13 @@ class UpdateFilter(StrEnum):
     all = "all"  # show all bugs regardless of last actor
 
 
+class LPSearch(StrEnum):
+    """Where triage finds Launchpad bugs."""
+
+    subscriptions = "subscriptions"  # bugs lp_team is subscribed to, per package or directly
+    packages = "packages"  # all bugs of lp_packages, ignoring lp_team's subscriptions
+
+
 class AIProvider(StrEnum):
     """LLM backend used for agentic triage."""
 
@@ -197,6 +204,9 @@ class TeamConfig(BaseModel):
     # source package -> tags; like a Launchpad subscription filter, only bugs of that package
     # carrying any of the tags are triaged (direct bug subscriptions are always kept)
     lp_package_tags: dict[str, list[str]] = {}
+    # where triage finds bugs; lp_team always decides whose activity is "ours"
+    lp_search: LPSearch = LPSearch.subscriptions
+    lp_packages: list[str] = []  # source packages searched with lp_search = "packages"
     discourse_categories: list[str] = []
     discourse_triage_categories: list[str] = []
     github_todo_labels: list[str] | None = None  # overridden by github_repos[*].todo_labels
@@ -213,6 +223,14 @@ class TeamConfig(BaseModel):
         if not isinstance(v, list):
             raise ValueError("github_repos must be a list")
         return [GithubRepoConfig.from_str_or_dict(item) for item in v]
+
+    @model_validator(mode="after")
+    def check_lp_search(self) -> Self:
+        if self.lp_search == LPSearch.packages and not self.lp_packages:
+            raise ValueError('lp_search = "packages" needs lp_packages')
+        if self.lp_search == LPSearch.subscriptions and self.lp_packages:
+            raise ValueError('lp_packages is only used with lp_search = "packages"')
+        return self
 
 
 class StarTriageConfig(BaseModel):

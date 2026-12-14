@@ -11,7 +11,7 @@ from launchpadlib.launchpad import Launchpad
 
 from startriage.config import TeamConfig
 from startriage.source import FetchMode, TaskFilterOptions
-from startriage.sources.launchpad.finder import _fetch_last_activity, _wanted, fetch_bugs
+from startriage.sources.launchpad.finder import _fetch_last_activity, _search_team_tasks, _wanted, fetch_bugs
 
 D0, D1, D2 = (datetime(2026, 10, day, tzinfo=timezone.utc) for day in (1, 2, 3))
 FIXED = "This bug was fixed in the package cacti - 1.2.31+ds1-3ubuntu2\n\n---------------\ncacti (...) ..."
@@ -122,3 +122,38 @@ def test_package_tag_filter(src, tags, direct, expected):
     )
     lp_task = SimpleNamespace(bug=SimpleNamespace(tags=tags))
     assert _wanted(team, src, lp_task, direct) is expected
+
+
+def test_package_search_replaces_team_search():
+    def task(bug, src):
+        return SimpleNamespace(bug_link=f"bugs/{bug}", target_link=f"ubuntu/+source/{src}")
+
+    def src_pkg(tasks):
+        return SimpleNamespace(searchTasks=lambda **kwargs: tasks)
+
+    def packages(pkgs):
+        def get_source_package(*, name):
+            return pkgs.get(name)
+
+        return get_source_package
+
+    def no_team_search(**kwargs):
+        raise AssertionError("team subscriptions must not be searched")
+
+    series = SimpleNamespace(
+        name="resolute",
+        active=True,
+        searchTasks=no_team_search,
+        getSourcePackage=packages({"linux": src_pkg([task(2, "linux")])}),
+    )
+    distro = SimpleNamespace(
+        name="ubuntu",
+        series_collection=[series, SimpleNamespace(active=False)],
+        searchTasks=no_team_search,
+        getSourcePackage=packages({"linux": src_pkg([task(1, "linux")]), "apparmor": src_pkg([])}),
+    )
+
+    tasks, direct = _search_team_tasks(distro, "team", ["linux", "apparmor"])
+
+    assert set(tasks) == {("bugs/1", "linux"), ("bugs/2", "linux")}
+    assert direct == set()

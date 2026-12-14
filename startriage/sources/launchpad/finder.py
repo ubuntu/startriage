@@ -21,7 +21,7 @@ from launchpadlib.launchpad import Launchpad
 
 from startriage.source import TaskFilterOptions
 
-from ...config import TeamConfig
+from ...config import LPSearch, TeamConfig
 from ...source import FetchMode
 from .models import LaunchpadTasks, Task
 
@@ -167,11 +167,34 @@ def _modified_in(start: datetime, end: datetime) -> dict[str, datetime]:
     return {"modified_since": start - timedelta(microseconds=1), "modified_before": end}
 
 
-def _search_team_tasks(distro, team, **kwargs) -> tuple[dict[tuple[str, str], object], set[tuple[str, str]]]:
-    """Search tasks the team is subscribed to, structurally or directly; also return the direct ones' keys."""
+def _search_team_tasks(
+    distro, team, packages: list[str] | None, **kwargs
+) -> tuple[dict[tuple[str, str], object], set[tuple[str, str]]]:
+    """Search tasks the team is subscribed to, structurally or directly; also return the direct ones' keys.
+
+    If *packages* is given, search the tasks of these source packages instead of the team's subscriptions.
+    """
+    if packages:
+        return _search_package_tasks(distro, packages, **kwargs), set()
     # searchTasks ANDs structural_subscriber and bug_subscriber, so OR them here
     direct = _search_tasks_all_series(distro, bug_subscriber=team, **kwargs)
     return _search_tasks_all_series(distro, structural_subscriber=team, **kwargs) | direct, set(direct)
+
+
+def _search_package_tasks(distro, packages: list[str], **kwargs) -> dict[tuple[str, str], object]:
+    """Search tasks of source packages in all active series, keyed like _search_tasks_all_series."""
+    targets = [distro, *(series for series in distro.series_collection if series.active)]
+    result = {}
+    for name in packages:
+        for target in targets:
+            src = target.getSourcePackage(name=name)
+            if src is None:
+                logger.warning("no source package %r in %s", name, target.name)
+                continue
+            result.update(
+                {(task.bug_link, _fast_target_name(task)): task for task in src.searchTasks(**kwargs)}
+            )
+    return result
 
 
 # Per-user events that are no triage activity, as regexes fully matching (whatchanged, new value);
@@ -309,6 +332,7 @@ def fetch_bugs(
             bugs_in_range, direct_subscriptions = _search_team_tasks(
                 ubuntu,
                 team,
+                team_config.lp_packages if team_config.lp_search == LPSearch.packages else None,
                 **_modified_in(filter.start, filter.end),
                 status=POSSIBLE_BUG_STATUSES,
             )
@@ -390,6 +414,7 @@ def fetch_bugs(
             in_window, direct = _search_team_tasks(
                 ubuntu,
                 team,
+                team_config.lp_packages if team_config.lp_search == LPSearch.packages else None,
                 **_modified_in(filter.start - shift, filter.end - shift),
                 status=OPEN_BUG_STATUSES,
             )

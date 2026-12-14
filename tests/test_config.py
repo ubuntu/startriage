@@ -312,3 +312,24 @@ def test_ai_secret_written_with_restricted_perms(tmp_path):
     )
     assert load_config(path).ai.openrouter_api_key == "or_secret"
     assert (path.stat().st_mode & 0o777) == 0o600
+
+
+@pytest.mark.parametrize(
+    "lines, error",
+    [
+        ('lp_search = "packages"\nlp_packages = ["linux"]', None),
+        ("", None),
+        ('lp_search = "packages"', "needs lp_packages"),
+        ('lp_packages = ["linux"]', 'only used with lp_search = "packages"'),
+    ],
+)
+def test_lp_search_packages(tmp_path, lines, error):
+    path = _write_toml(
+        tmp_path,
+        f'[team.t]\nlp_team = "t"\nlp_todo_tag = "todo"\n{lines}\n',
+    )
+    if error:
+        with pytest.raises(ConfigError, match=error):
+            load_config(path)
+    else:
+        load_config(path)
