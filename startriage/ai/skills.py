@@ -110,7 +110,9 @@ def load_package_notes(package: str) -> PackageNotes | None:
 
 def _team_context(team: TeamConfig) -> str:
     """Team-specific context appended to the core rules."""
-    lines = ["# Team context", f"- Launchpad team: `{team.lp_team}`"]
+    lines = ["# Team context"]
+    if team.lp_team:
+        lines.append(f"- Launchpad team: `{team.lp_team}`")
     if team.lp_todo_tag:
         lines.append(
             f"- Todo tag `{team.lp_todo_tag}`: a known fix or a high priority; "
@@ -118,14 +120,14 @@ def _team_context(team: TeamConfig) -> str:
         )
     if team.lp_discuss_tag:
         lines.append(f"- Discuss tag `{team.lp_discuss_tag}`: ambiguous; the team should discuss it.")
-    return "\n".join(lines)
+    return "\n".join(lines) if len(lines) > 1 else ""
 
 
 def system_prompt(phase: str, packages: list[str], *, team: TeamConfig | None = None) -> str:
     """The system prompt of ``phase``: the core rules, team context, the phase skill and package notes."""
     parts = [load_skill(CORE).body]
-    if team is not None:
-        parts.append(_team_context(team))
+    if team is not None and (ctx := _team_context(team)):
+        parts.append(ctx)
     parts.append(load_skill(phase).body)
     for package in dict.fromkeys(packages):
         notes = load_package_notes(package) if package else None

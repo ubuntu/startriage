@@ -9,9 +9,15 @@ from typing import cast
 import pytest
 from launchpadlib.launchpad import Launchpad
 
-from startriage.config import TeamConfig
+from startriage.config import ConfigError, LPSubscription, TeamConfig
 from startriage.source import FetchMode, TaskFilterOptions
-from startriage.sources.launchpad.finder import _fetch_last_activity, _wanted, fetch_bugs
+from startriage.sources.launchpad.finder import (
+    _fetch_last_activity,
+    _resolve_package_targets,
+    _search_triage_tasks,
+    _wanted,
+    fetch_bugs,
+)
 
 D0, D1, D2 = (datetime(2026, 10, day, tzinfo=timezone.utc) for day in (1, 2, 3))
 FIXED = "This bug was fixed in the package cacti - 1.2.31+ds1-3ubuntu2\n\n---------------\ncacti (...) ..."
@@ -122,3 +128,159 @@ def test_package_tag_filter(src, tags, direct, expected):
     )
     lp_task = SimpleNamespace(bug=SimpleNamespace(tags=tags))
     assert _wanted(team, src, lp_task, direct) is expected
+
+
+def _fake_lp_task(bug_num: int, src: str, *, tags: list[str] | None = None, by: str = "stranger", dt=D1):
+    return SimpleNamespace(
+        bug_link=f"https://api.launchpad.net/devel/bugs/{bug_num}",
+        target_link=f"https://api.launchpad.net/devel/ubuntu/+source/{src}",
+        title=f"Bug #{bug_num} in {src} (Ubuntu): title {bug_num}",
+        status="New",
+        importance="Undecided",
+        assignee_link=None,
+        bug=SimpleNamespace(
+            tags=tags or [],
+            date_last_updated=dt,
+            messages=[_msg(dt, by)],
+            activity=[],
+        ),
+        __str__=lambda self: f"https://api.launchpad.net/devel/ubuntu/+source/{src}/+bug/{bug_num}",
+    )
+
+
+def test_triage_search_combines_subscriptions_and_packages():
+    seen_calls: list[tuple[str, dict]] = []
+
+    def src_pkg(label, tasks):
+        def search(**kwargs):
+            seen_calls.append((label, kwargs))
+            return tasks
+
+        return SimpleNamespace(searchTasks=search)
+
+    def distro_search(**kwargs):
+        if "structural_subscriber" in kwargs:
+            return [_fake_lp_task(1, "openssh")]
+        if "bug_subscriber" in kwargs:
+            return [_fake_lp_task(2, "nginx")]
+        raise AssertionError(f"unexpected distro search: {kwargs}")
+
+    def packages(pkgs):
+        return lambda *, name: pkgs.get(name)
+
+    series = SimpleNamespace(
+        name="resolute",
+        active=True,
+        searchTasks=lambda **kwargs: [],
+        getSourcePackage=packages({"linux": src_pkg("resolute/linux", [_fake_lp_task(4, "linux")])}),
+    )
+    distro = SimpleNamespace(
+        name="ubuntu",
+        series_collection=[series, SimpleNamespace(active=False)],
+        searchTasks=distro_search,
+        getSourcePackage=packages(
+            {
+                "linux": src_pkg("ubuntu/linux", [_fake_lp_task(3, "linux")]),
+                "apparmor": src_pkg("ubuntu/apparmor", []),
+            }
+        ),
+    )
+
+    cfg = TeamConfig(
+        lp_team="t",
+        lp_subscriptions=[LPSubscription.packages, LPSubscription.bugs],
+        lp_packages=["linux", "apparmor"],
+        lp_package_tags={"linux": ["apparmor"]},
+    )
+    resolved = _resolve_package_targets(distro, cfg.lp_packages)
+    tasks, direct = _search_triage_tasks(distro, "team", cfg, resolved, status=["New"])
+
+    assert {k[0].rsplit("/", 1)[-1] for k in tasks} == {"1", "2", "3", "4"}
+    assert {k[0].rsplit("/", 1)[-1] for k in direct} == {"2"}
+    # lp_package_tags pushed down to Launchpad searchTasks for linux, untouched for apparmor
+    linux_calls = [kw for lbl, kw in seen_calls if lbl.endswith("/linux")]
+    assert len(linux_calls) == 2
+    assert all(kw["tags"] == ["apparmor"] and kw["tags_combinator"] == "Any" for kw in linux_calls)
+    apparmor_calls = [kw for lbl, kw in seen_calls if lbl.endswith("/apparmor")]
+    assert apparmor_calls == [{"status": ["New"]}]
+
+
+def test_package_search_only_skips_subscriptions_and_caches_resolution():
+    lookup_counts: dict[str, int] = {}
+
+    def no_team_search(**kwargs):
+        raise AssertionError("team subscriptions must not be searched")
+
+    def make_get_source(target_name, pkgs):
+        def get_source_package(*, name):
+            lookup_counts[f"{target_name}:{name}"] = lookup_counts.get(f"{target_name}:{name}", 0) + 1
+            return pkgs.get(name)
+
+        return get_source_package
+
+    t1 = _fake_lp_task(10, "linux", by="me")
+    t2 = _fake_lp_task(11, "linux", by="stranger")
+    src = SimpleNamespace(searchTasks=lambda **kwargs: [t1, t2])
+    series = SimpleNamespace(
+        name="resolute",
+        active=True,
+        searchTasks=no_team_search,
+        getSourcePackage=make_get_source("resolute", {"linux": src}),
+    )
+    distro = SimpleNamespace(
+        name="ubuntu",
+        series_collection=[series],
+        searchTasks=no_team_search,
+        getSourcePackage=make_get_source("ubuntu", {"linux": src}),
+        getSeries=lambda *, name_or_version: SimpleNamespace(getPackageUploads=lambda **kwargs: []),
+    )
+    lp = SimpleNamespace(
+        distributions={"Ubuntu": distro},
+        people={},
+        me=SimpleNamespace(self_link=_link("me")),
+    )
+    task_filter = TaskFilterOptions(
+        team="adhoc",
+        start=D0,
+        end=D2,
+        recent_since=D1,
+        old_since=D0,
+        sources=frozenset(),
+        show_expiration=True,
+    )
+
+    result = fetch_bugs(
+        cast(Launchpad, lp),
+        TeamConfig(lp_packages=["linux", "missing-pkg"]),
+        task_filter,
+        FetchMode.triage,
+        update_filter="theirs",
+    )
+
+    # lp.me used for "ours": bug 10 (by "me") filtered out, bug 11 kept
+    assert [t.number for t in result.tasks] == ["11"]
+    # getSourcePackage resolved once despite main + 2 expiring windows
+    assert lookup_counts["ubuntu:linux"] == 1
+    assert lookup_counts["resolute:linux"] == 1
+    # missing package skipped on series once distro lookup returned None
+    assert lookup_counts["ubuntu:missing-pkg"] == 1
+    assert "resolute:missing-pkg" not in lookup_counts
+
+
+def test_todo_without_tag_raises():
+    lp = SimpleNamespace(
+        distributions={"Ubuntu": SimpleNamespace(series_collection=[])},
+        people={},
+        me=SimpleNamespace(self_link=_link("me")),
+    )
+    task_filter = TaskFilterOptions(
+        team="adhoc",
+        start=D0,
+        end=D2,
+        recent_since=D1,
+        old_since=D0,
+        sources=frozenset(),
+        show_expiration=False,
+    )
+    with pytest.raises(ConfigError, match="lp_todo_tag"):
+        fetch_bugs(cast(Launchpad, lp), TeamConfig(lp_packages=["linux"]), task_filter, FetchMode.todo, None)

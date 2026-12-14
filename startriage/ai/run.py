@@ -159,14 +159,18 @@ def work_items_from_tasks(tasks: list[Task]) -> list[WorkItem]:
     return [work_item_from_payload(p) for p in payloads_from_tasks(tasks)]
 
 
-def team_members(lp: Launchpad, team: str) -> frozenset[str]:
-    """Launchpad names of the team and its members (blocking LP access)."""
+def team_members(lp: Launchpad, team: str | None) -> frozenset[str]:
+    """Launchpad names of the team and its members, or the logged-in user if *team* is None."""
     try:
+        if team is None:
+            return frozenset({lp.me.name})
         people = lp.people[team]
         return frozenset({team, *(person.name for person in people.participants)})
     except Exception:
         logger.warning(
-            "Could not read the members of %s; no activity counts as the team's", team, exc_info=True
+            "Could not read the members of %s; no activity counts as the team's",
+            team or "lp.me",
+            exc_info=True,
         )
         return frozenset()
 

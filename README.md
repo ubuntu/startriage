@@ -74,6 +74,8 @@ lp_discuss_tag = "desktop-discuss"       # optional: tag for ambiguous bugs
 lp_freezer_tag = "desktop-freezer"       # optional: deferred todo bucket
 lp_ignore_packages = ["linux", "linux-meta"]
 lp_package_tags = {systemd = ["desktop"]}  # optional: only bugs of a package with any of these tags
+# lp_subscriptions = ["packages", "bugs"]  # optional: lp_team subscriptions to query ([] to disable)
+# lp_packages = ["systemd", "gnome-shell"] # optional: explicit source packages to also triage
 discourse_categories = ["desktop"]
 discourse_triage_categories = ["desktop/triage"]  # show replies only
 github_repos = [

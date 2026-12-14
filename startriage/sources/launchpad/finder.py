@@ -21,7 +21,7 @@ from launchpadlib.launchpad import Launchpad
 
 from startriage.source import TaskFilterOptions
 
-from ...config import TeamConfig
+from ...config import ConfigError, LPSubscription, TeamConfig
 from ...source import FetchMode
 from .models import LaunchpadTasks, Task
 
@@ -167,11 +167,69 @@ def _modified_in(start: datetime, end: datetime) -> dict[str, datetime]:
     return {"modified_since": start - timedelta(microseconds=1), "modified_before": end}
 
 
-def _search_team_tasks(distro, team, **kwargs) -> tuple[dict[tuple[str, str], object], set[tuple[str, str]]]:
-    """Search tasks the team is subscribed to, structurally or directly; also return the direct ones' keys."""
-    # searchTasks ANDs structural_subscriber and bug_subscriber, so OR them here
-    direct = _search_tasks_all_series(distro, bug_subscriber=team, **kwargs)
-    return _search_tasks_all_series(distro, structural_subscriber=team, **kwargs) | direct, set(direct)
+def _resolve_package_targets(distro, packages: list[str]) -> list[tuple[str, list]]:
+    """Resolve Launchpad source-package targets once across *distro* and its active series.
+
+    A missing package name on *distro* cannot exist in any series either, so we
+    warn once and skip the remaining series lookups.
+    """
+    active_series = [series for series in distro.series_collection if series.active]
+    resolved: list[tuple[str, list]] = []
+    for name in dict.fromkeys(packages):
+        distro_src = distro.getSourcePackage(name=name)
+        if distro_src is None:
+            logger.warning("no source package %r in %s", name, distro.name)
+            continue
+        targets = [distro_src]
+        for series in active_series:
+            series_src = series.getSourcePackage(name=name)
+            if series_src is not None:
+                targets.append(series_src)
+        resolved.append((name, targets))
+    return resolved
+
+
+def _search_package_tasks(
+    resolved_packages: list[tuple[str, list]],
+    package_tags: dict[str, list[str]],
+    **kwargs,
+) -> dict[tuple[str, str], object]:
+    """Search tasks of pre-resolved source packages, pushing package tag filters to Launchpad."""
+    result: dict[tuple[str, str], object] = {}
+    for name, targets in resolved_packages:
+        search_kwargs = kwargs
+        if tags := package_tags.get(name):
+            search_kwargs = {**kwargs, "tags": tags, "tags_combinator": "Any"}
+        for src in targets:
+            result.update(
+                {(task.bug_link, _fast_target_name(task)): task for task in src.searchTasks(**search_kwargs)}
+            )
+    return result
+
+
+def _search_triage_tasks(
+    distro,
+    team,
+    team_config: TeamConfig,
+    resolved_packages: list[tuple[str, list]],
+    **kwargs,
+) -> tuple[dict[tuple[str, str], object], set[tuple[str, str]]]:
+    """Search triage tasks from configured subscriptions and explicit packages.
+
+    Returns ``(tasks, direct_subscription_keys)``.
+    """
+    tasks: dict[tuple[str, str], object] = {}
+    direct: dict[tuple[str, str], object] = {}
+    # searchTasks ANDs structural_subscriber and bug_subscriber, so query them separately
+    if LPSubscription.packages in team_config.lp_subscriptions:
+        tasks.update(_search_tasks_all_series(distro, structural_subscriber=team, **kwargs))
+    if LPSubscription.bugs in team_config.lp_subscriptions:
+        direct = _search_tasks_all_series(distro, bug_subscriber=team, **kwargs)
+    if resolved_packages:
+        tasks.update(_search_package_tasks(resolved_packages, team_config.lp_package_tags, **kwargs))
+    if direct:
+        tasks.update(direct)
+    return tasks, set(direct)
 
 
 # Per-user events that are no triage activity, as regexes fully matching (whatchanged, new value);
@@ -298,26 +356,36 @@ def fetch_bugs(
     """
 
     ubuntu = lp.distributions["Ubuntu"]
-    team = lp.people[team_config.lp_team]
+    if team_config.lp_team:
+        subscriber = lp.people[team_config.lp_team]
+        team_user_links = {p.self_link for p in subscriber.participants}
+    else:
+        subscriber = lp.me
+        team_user_links = {subscriber.self_link}
 
-    activity_people = lp.people[team_config.lp_team].participants
-    team_user_links = {p.self_link for p in activity_people}
+    resolved_packages = (
+        _resolve_package_targets(ubuntu, team_config.lp_packages)
+        if mode == FetchMode.triage and team_config.lp_packages
+        else []
+    )
 
     match mode:
         case FetchMode.triage:
             logger.debug("fetching tasks modified in %s..%s...", filter.start, filter.end)
-            bugs_in_range, direct_subscriptions = _search_team_tasks(
+            bugs_in_range, direct_subscriptions = _search_triage_tasks(
                 ubuntu,
-                team,
+                subscriber,
+                team_config,
+                resolved_packages,
                 **_modified_in(filter.start, filter.end),
                 status=POSSIBLE_BUG_STATUSES,
             )
 
         case FetchMode.todo:
             # A bug tagged both todo and freezer counts as todo (actionable).
-            tags = [team_config.lp_todo_tag]
-            if team_config.lp_freezer_tag:
-                tags.append(team_config.lp_freezer_tag)
+            tags = [t for t in (team_config.lp_todo_tag, team_config.lp_freezer_tag) if t]
+            if not tags:
+                raise ConfigError("todo mode requires lp_todo_tag (or lp_freezer_tag) in team config")
             logger.debug("fetching todo tasks (tags %s)...", tags)
             bugs_in_range = _search_tasks_all_series(
                 ubuntu,
@@ -328,11 +396,14 @@ def fetch_bugs(
             direct_subscriptions = set()
 
         case FetchMode.subscribed:
-            logger.debug("fetching subscribed tasks (subscriber = %s)...", team)
+            logger.debug("fetching subscribed tasks (subscriber = %s)...", subscriber)
+            sub_tags = ["-bot-stop-nagging"]
+            if team_config.lp_todo_tag:
+                sub_tags.append(f"-{team_config.lp_todo_tag}")
             bugs_in_range = _search_tasks_all_series(
                 ubuntu,
-                bug_subscriber=team,
-                tags=["-bot-stop-nagging", f"-{team_config.lp_todo_tag}"],
+                bug_subscriber=subscriber,
+                tags=sub_tags,
                 tags_combinator="All",
                 status=OPEN_BUG_STATUSES,
             )
@@ -373,7 +444,7 @@ def fetch_bugs(
             mode == FetchMode.todo
             and team_config.lp_freezer_tag
             and team_config.lp_freezer_tag in task.tags
-            and team_config.lp_todo_tag not in task.tags
+            and (not team_config.lp_todo_tag or team_config.lp_todo_tag not in task.tags)
         ):
             # freezer tasks: watched but not actionable yet
             freezer_tasks.append(task)
@@ -387,9 +458,11 @@ def fetch_bugs(
 
         def _expiring_window(days: int) -> list[Task]:
             shift = timedelta(days=days)
-            in_window, direct = _search_team_tasks(
+            in_window, direct = _search_triage_tasks(
                 ubuntu,
-                team,
+                subscriber,
+                team_config,
+                resolved_packages,
                 **_modified_in(filter.start - shift, filter.end - shift),
                 status=OPEN_BUG_STATUSES,
             )

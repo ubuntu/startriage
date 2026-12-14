@@ -12,6 +12,7 @@ from startriage.config import (
     AIConfigError,
     AIProvider,
     ConfigError,
+    LPSubscription,
     load_config,
     update_user_config,
 )
@@ -312,3 +313,37 @@ def test_ai_secret_written_with_restricted_perms(tmp_path):
     )
     assert load_config(path).ai.openrouter_api_key == "or_secret"
     assert (path.stat().st_mode & 0o777) == 0o600
+
+
+@pytest.mark.parametrize(
+    "lines, expected_subs, expected_pkgs",
+    [
+        ('lp_team = "t"\nlp_todo_tag = "todo"', [LPSubscription.packages, LPSubscription.bugs], []),
+        ('lp_team = "t"\nlp_subscriptions = ["bugs"]', [LPSubscription.bugs], []),
+        ('lp_team = "t"\nlp_subscriptions = []\nlp_packages = ["linux", "linux"]', [], ["linux"]),
+        (
+            'lp_team = "t"\nlp_packages = ["apparmor", "linux"]',
+            [LPSubscription.packages, LPSubscription.bugs],
+            ["apparmor", "linux"],
+        ),
+        ('lp_packages = ["linux"]', [], ["linux"]),
+        (
+            'lp_packages = ["linux"]\nlp_subscriptions = ["bugs"]',
+            [LPSubscription.bugs],
+            ["linux"],
+        ),
+    ],
+)
+def test_lp_subscriptions_and_packages(tmp_path, lines, expected_subs, expected_pkgs):
+    path = _write_toml(tmp_path, f"[team.t]\n{lines}\n")
+    team = load_config(path).get_team("t")
+    assert team.lp_subscriptions == expected_subs
+    assert team.lp_packages == expected_pkgs
+
+
+def test_lp_packages_ignore_overlap_error(tmp_path):
+    path = _write_toml(
+        tmp_path, '[team.t]\nlp_team = "t"\nlp_packages = ["linux"]\nlp_ignore_packages = ["linux"]\n'
+    )
+    with pytest.raises(ConfigError, match="overlap: linux"):
+        load_config(path)

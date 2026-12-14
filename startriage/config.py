@@ -22,6 +22,13 @@ class UpdateFilter(StrEnum):
     all = "all"  # show all bugs regardless of last actor
 
 
+class LPSubscription(StrEnum):
+    """Launchpad subscription types queried in triage mode."""
+
+    packages = "packages"  # structural subscriptions (packages lp_team is subscribed to)
+    bugs = "bugs"  # direct bug subscriptions (bugs lp_team is subscribed to)
+
+
 class AIProvider(StrEnum):
     """LLM backend used for agentic triage."""
 
@@ -189,14 +196,18 @@ class GithubRepoConfig(BaseModel):
 class TeamConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    lp_team: str
-    lp_todo_tag: str
+    lp_team: str | None = None
+    lp_todo_tag: str | None = None
     lp_discuss_tag: str | None = None
     lp_freezer_tag: str | None = None
     lp_ignore_packages: list[str] = []
     # source package -> tags; like a Launchpad subscription filter, only bugs of that package
     # carrying any of the tags are triaged (direct bug subscriptions are always kept)
     lp_package_tags: dict[str, list[str]] = {}
+    # which lp_team subscriptions triage queries; [] disables subscription search
+    lp_subscriptions: list[LPSubscription] = [LPSubscription.packages, LPSubscription.bugs]
+    # explicit source packages to triage, combined with lp_subscriptions
+    lp_packages: list[str] = []
     discourse_categories: list[str] = []
     discourse_triage_categories: list[str] = []
     github_todo_labels: list[str] | None = None  # overridden by github_repos[*].todo_labels
@@ -213,6 +224,23 @@ class TeamConfig(BaseModel):
         if not isinstance(v, list):
             raise ValueError("github_repos must be a list")
         return [GithubRepoConfig.from_str_or_dict(item) for item in v]
+
+    @field_validator("lp_subscriptions", "lp_packages", "lp_ignore_packages", mode="after")
+    @classmethod
+    def dedup_list(cls, v: list) -> list:
+        return list(dict.fromkeys(v))
+
+    @model_validator(mode="after")
+    def check_lp_config(self) -> Self:
+        overlap = sorted(set(self.lp_packages) & set(self.lp_ignore_packages))
+        if overlap:
+            names = ", ".join(overlap)
+            raise ValueError(f"lp_packages and lp_ignore_packages overlap: {names}")
+        # A team config listing explicit lp_packages without lp_team is package-only
+        # unless lp_subscriptions was explicitly requested.
+        if self.lp_team is None and self.lp_packages and "lp_subscriptions" not in self.model_fields_set:
+            self.lp_subscriptions = []
+        return self
 
 
 class StarTriageConfig(BaseModel):
