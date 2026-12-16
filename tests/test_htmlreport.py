@@ -112,12 +112,15 @@ async def test_github_external():
         issue(3, "member", "outsider"),
         issue(4, "member", None),
         issue(5, "outsider", None, state="closed"),
+        # a member's own item, and their answer to another member, need the rest of the team
+        issue(7, "member", "member"),
+        issue(8, "member", "other"),
     ]
     results = [RepoResult("o/r", issues=issues)]
 
-    triage = GithubTriage(start=None, end=None, results=results, team_members={"member"})
+    triage = GithubTriage(start=None, end=None, results=results, team_members={"member", "other"})
     external = {i.key for i in await triage.report_items(None) if Flag.EXTERNAL in i.flags}
-    assert external == {"o/r#1", "o/r#3"}
+    assert external == {"o/r#1", "o/r#3", "o/r#4", "o/r#7"}
 
     unknown = GithubTriage(start=None, end=None, results=results)
     assert not any(Flag.EXTERNAL in i.flags for i in await unknown.report_items(None))
@@ -125,12 +128,12 @@ async def test_github_external():
     issues.append(issue(6, "outsider", None))
     issues[-1].author = None  # deleted user
     for update_filter, expected in [
-        (UpdateFilter.theirs, [1, 3, 5, 6]),
-        (UpdateFilter.ours, [2, 4, 6]),
-        (UpdateFilter.all, [1, 2, 3, 4, 5, 6]),
+        (UpdateFilter.theirs, [1, 3, 4, 5, 7, 6]),
+        (UpdateFilter.ours, [2, 8, 6]),
+        (UpdateFilter.all, [1, 2, 3, 4, 5, 7, 8, 6]),
     ]:
         filtered = [RepoResult("o/r", issues=list(issues))]
-        _apply_update_filter(filtered, update_filter, {"member"})
+        _apply_update_filter(filtered, update_filter, {"member", "other"})
         assert [i.number for i in filtered[0].issues] == expected, update_filter
 
 
