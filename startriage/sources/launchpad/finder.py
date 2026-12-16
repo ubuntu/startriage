@@ -151,6 +151,16 @@ def _search_tasks_all_series(distro, **kwargs) -> dict[tuple[str, str], object]:
     return result
 
 
+def _wanted(team_config: TeamConfig, src: str, lp_task, direct: bool) -> bool:
+    """Whether a task passes the team's package ignore list and package tag filters."""
+    if src in team_config.lp_ignore_packages:
+        return False
+    tags = team_config.lp_package_tags.get(src)
+    if not tags or direct:
+        return True
+    return not set(tags).isdisjoint(lp_task.bug.tags)
+
+
 def _modified_in(start: datetime, end: datetime) -> dict[str, datetime]:
     """searchTasks arguments for the half-open interval [start, end)."""
     # Launchpad compares `> modified_since`, at microsecond precision
@@ -336,7 +346,9 @@ def fetch_bugs(
     last_activity_cache: dict[str, tuple[datetime | None, bool]] = {}
     for (bug_link, _), lp_task in bugs_in_range.items():
         src = _fast_target_name(lp_task)
-        if src in team_config.lp_ignore_packages:
+        # todo-tagged and directly subscribed bugs are the team's own picks: no tag filter
+        keep = mode == FetchMode.todo or (bug_link, src) in direct_subscriptions
+        if not _wanted(team_config, src, lp_task, keep):
             continue
         last_date, is_ours = _last_activity(last_activity_cache, src, bug_link, lp_task, team_user_links)
 
@@ -384,7 +396,7 @@ def fetch_bugs(
             result = []
             for bug_ref, lp_task in in_window.items():
                 src = _fast_target_name(lp_task)
-                if src in team_config.lp_ignore_packages:
+                if not _wanted(team_config, src, lp_task, bug_ref in direct):
                     continue
                 _, is_ours = _last_activity(last_activity_cache, src, bug_ref[0], lp_task, team_user_links)
                 result.append(
