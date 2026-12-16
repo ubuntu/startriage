@@ -12,7 +12,7 @@ from typing import Any
 
 import aiohttp
 
-from ...config import StarTriageConfig
+from ...config import StarTriageConfig, TeamConfig
 from ...output import Flag, Link, OutputConfig, OutputFormat, ReportItem, TriageResult, hyperlink
 from ...savebugs import BugPersistor
 from ...source import FetchMode, TaskFilterOptions
@@ -361,7 +361,7 @@ async def find(
 ) -> DiscourseTriage:
     """Fetch all Discourse data for the given categories and date range."""
 
-    team_config = config.get_team(filter.team)
+    team_config = config.get_team(filter.team) if filter.team is not None else TeamConfig()
 
     async with aiohttp.ClientSession() as session:
         finder = DiscourseFinder()

@@ -219,6 +219,26 @@ GREEN = done
         metavar="DAYS",
         help="Minimum days of being stuck in proposed to be included in triage",
     )
+    pkg_exclusive_group = triage_p.add_mutually_exclusive_group()
+    pkg_exclusive_group.add_argument(
+        "-p",
+        "--package",
+        action="append",
+        metavar="PKG[,PKG]",
+        help=(
+            "Triage only these Launchpad source packages (repeatable or comma-separated); "
+            "works without a team config and defaults to -s launchpad"
+        ),
+    )
+    pkg_exclusive_group.add_argument(
+        "--extra-package",
+        action="append",
+        metavar="PKG[,PKG]",
+        help=(
+            "Additional Launchpad source packages to triage alongside the team's config "
+            "(repeatable or comma-separated)"
+        ),
+    )
     triage_p.set_defaults(func=_run_triage)
 
     # --- todo ---
@@ -372,6 +392,9 @@ def _filter_from_args(
         flag_old=args.flag_old,
         show_expiration=not getattr(args, "no_expiration", False),
         update_filter=getattr(args, "update", None),  # only for triage command
+        packages=getattr(args, "package", None),
+        extra_packages=getattr(args, "extra_package", None),
+        ignore_disabled=args.no_ignore_list,
     )
 
 
@@ -424,9 +447,6 @@ async def _run_triage(args: argparse.Namespace, config: StarTriageConfig) -> Non
         resolve_tools(config, args.config)
 
     filter = _filter_from_args(config, args)
-    team = config.get_team(filter.team)
-    if args.no_ignore_list:
-        team = team.model_copy(update={"lp_ignore_packages": []})
 
     general = config.general
     if args.expire_level1 is not None:

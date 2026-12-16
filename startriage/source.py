@@ -19,7 +19,7 @@ class FetchMode(StrEnum):
 
 @dataclass(frozen=True)
 class TaskFilterOptions:
-    team: str
+    team: str | None
     start: datetime
     end: datetime
     recent_since: datetime
@@ -27,6 +27,12 @@ class TaskFilterOptions:
     sources: frozenset[TriageSource]
     show_expiration: bool = True
     update_filter: UpdateFilter | None = None
+    # Explicit Launchpad source packages: when set, query ONLY these packages (no team subscriptions).
+    packages: tuple[str, ...] = ()
+    # Additional Launchpad source packages merged into the search.
+    extra_packages: tuple[str, ...] = ()
+    # Disable team.lp_ignore_packages (--no-ignore-list).
+    ignore_disabled: bool = False
 
 
 @dataclass(frozen=True)

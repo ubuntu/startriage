@@ -59,6 +59,43 @@ def test_build_filter_exclusive(config):
         build_filter(config, interval="2026-09-28", triage_day="monday")
 
 
+def test_build_filter_packages_only(config):
+    opts = build_filter(config, interval="2026-09-28", packages=["systemd, openssh", "systemd"])
+    assert opts.packages == ("systemd", "openssh")
+    assert opts.extra_packages == ()
+    assert {s.name for s in opts.sources} == {"launchpad"}
+
+
+def test_build_filter_packages_only_without_team(tmp_path):
+    # multiple teams configured and no default_team: -p still works without -t
+    p = tmp_path / "startriage.toml"
+    p.write_text('[team.a]\nlp_team = "a"\n[team.b]\nlp_team = "b"\n')
+    cfg = load_config(p)
+    opts = build_filter(cfg, interval="2026-09-28", packages=["openssh"])
+    assert opts.team is None
+    assert opts.packages == ("openssh",)
+    assert {s.name for s in opts.sources} == {"launchpad"}
+
+
+def test_build_filter_extra_packages(config):
+    opts = build_filter(config, interval="2026-09-28", extra_packages=["apparmor,linux"])
+    assert opts.packages == ()
+    assert opts.extra_packages == ("apparmor", "linux")
+    assert len(opts.sources) == 4
+
+
+def test_build_filter_unknown_source_raises(config):
+    from startriage.config import ConfigError
+
+    with pytest.raises(ConfigError, match="Unknown source"):
+        build_filter(config, interval="2026-09-28", sources="launchpad,bogus")
+
+
+def test_build_filter_packages_and_extra_exclusive(config):
+    with pytest.raises(ValueError):
+        build_filter(config, interval="2026-09-28", packages=["a"], extra_packages=["b"])
+
+
 @pytest.mark.asyncio
 async def test_fetch_captures_errors(config):
     ok = _proposed()

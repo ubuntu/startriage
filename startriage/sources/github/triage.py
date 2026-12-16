@@ -11,7 +11,7 @@ from typing import Any
 
 import aiohttp
 
-from ...config import StarTriageConfig, UpdateFilter
+from ...config import StarTriageConfig, TeamConfig, UpdateFilter
 from ...output import (
     Flag,
     Link,
@@ -276,7 +276,7 @@ async def find(
     else:
         logger.debug("fetching github data through anonymous access")
 
-    team_config = config.get_team(filter.team)
+    team_config = config.get_team(filter.team) if filter.team is not None else TeamConfig()
     headers = _make_headers(token)
 
     team_label_list = team_config.github_todo_labels

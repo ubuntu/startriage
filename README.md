@@ -26,6 +26,11 @@ startriage triage
 # Triage for a different configured team
 startriage -t my-team triage
 
+# Triage specific Launchpad source packages without a team config (or add to a team)
+startriage triage -p systemd,openssh
+startriage todo -p systemd,openssh
+startriage -t my-team triage --extra-package openldap
+
 # Generate an interactive HTML page (with checkboxes + Discourse export) or Markdown
 # Note: in the snap, /tmp is private — write under your home directory
 startriage triage --html ~/triage.html

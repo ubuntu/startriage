@@ -374,7 +374,25 @@ async def find(
     """Fetch Launchpad bugs."""
     effective_update_filter = filter.update_filter or config.general.triage_updates
 
-    team_config = config.get_team(filter.team)
+    team_config = config.get_team(filter.team) if filter.team is not None else TeamConfig()
+    if filter.packages:
+        team_config = team_config.model_copy(
+            update={
+                "lp_subscriptions": [],
+                "lp_packages": list(filter.packages),
+                "lp_ignore_packages": [],
+            }
+        )
+    elif filter.extra_packages:
+        extra = set(filter.extra_packages)
+        team_config = team_config.model_copy(
+            update={
+                "lp_packages": list(dict.fromkeys([*team_config.lp_packages, *filter.extra_packages])),
+                "lp_ignore_packages": [p for p in team_config.lp_ignore_packages if p not in extra],
+            }
+        )
+    if filter.ignore_disabled:
+        team_config = team_config.model_copy(update={"lp_ignore_packages": []})
 
     logger.debug("Logging into Launchpad…")
     lp = await asyncio.to_thread(connect_launchpad, config.general.lp_credentials_file)

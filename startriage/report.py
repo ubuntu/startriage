@@ -45,6 +45,15 @@ def _triage_range_labels(opts: TaskFilterOptions) -> tuple[str, str, str]:
     return range_str, range_verbose, triage_task_note
 
 
+def _triage_target_label(opts: TaskFilterOptions, *, quote_team: bool = True) -> str:
+    if opts.packages:
+        return f"packages {', '.join(opts.packages)}"
+    label = f"team {opts.team!r}" if quote_team else f"team {opts.team}"
+    if opts.extra_packages:
+        label += f" + {', '.join(opts.extra_packages)}"
+    return label
+
+
 async def gather_triage(
     config: StarTriageConfig,
     opts: TaskFilterOptions,
@@ -58,7 +67,7 @@ async def gather_triage(
     range_str, range_verbose, triage_task_note = _triage_range_labels(opts)
 
     if output_cfg.fmt == OutputFormat.TERMINAL:
-        print(f"Triage{range_str} for team {opts.team!r}", file=output_cfg.out)
+        print(f"Triage{range_str} for {_triage_target_label(opts)}", file=output_cfg.out)
 
     if range_verbose:
         match output_cfg.fmt:
@@ -104,7 +113,8 @@ async def emit_triage_outputs(
             logging.info("Markdown written to %s", output_cfg.markdown_path)
 
         if output_cfg.html_path:
-            subtitle = f"team {opts.team}" + (f", items updated {range_verbose}" if range_verbose else "")
+            target = _triage_target_label(opts, quote_team=False)
+            subtitle = target + (f", items updated {range_verbose}" if range_verbose else "")
             days = dict.fromkeys(d.isoformat() for d in (opts.start.date(), last_day(opts.end)))
             filename = "-".join(["triage", *days]) + ".md"
             await write_report(

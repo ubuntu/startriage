@@ -77,7 +77,7 @@ extend-exclude = [
 select = ["E", "W", "B", "F", "I", "C", "N", "PL", "RUF", "PYI", "I001"]
 ignore = ["E722", "PLR2004", "PLR0912", "PLR5501", "PLC0415", "PLR0911", "C408", "PLR0915"]
 mccabe.max-complexity = 25
-pylint.max-args = 10
+pylint.max-args = 15
 
 [tool.ty.analysis]
 allowed-unresolved-imports = ["copilot", "copilot.*"]

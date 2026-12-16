@@ -8,7 +8,7 @@ from typing import Any
 
 import aiohttp
 
-from ...config import StarTriageConfig
+from ...config import StarTriageConfig, TeamConfig
 from ...dates import last_day
 from ...output import (
     Link,
@@ -218,7 +218,7 @@ async def find(
             teams=[],
         )
 
-    team_config = config.get_team(opts.team)
+    team_config = config.get_team(opts.team) if opts.team is not None else TeamConfig()
     teams = team_config.proposed_migration_teams
     min_age = config.general.proposed_min_age
 

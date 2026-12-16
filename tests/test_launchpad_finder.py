@@ -18,6 +18,7 @@ from startriage.sources.launchpad.finder import (
     _wanted,
     fetch_bugs,
 )
+from startriage.sources.launchpad.triage import find as lp_find
 
 D0, D1, D2 = (datetime(2026, 10, day, tzinfo=timezone.utc) for day in (1, 2, 3))
 FIXED = "This bug was fixed in the package cacti - 1.2.31+ds1-3ubuntu2\n\n---------------\ncacti (...) ..."
@@ -284,3 +285,75 @@ def test_todo_without_tag_raises():
     )
     with pytest.raises(ConfigError, match="lp_todo_tag"):
         fetch_bugs(cast(Launchpad, lp), TeamConfig(lp_packages=["linux"]), task_filter, FetchMode.todo, None)
+
+
+@pytest.mark.asyncio
+async def test_launchpad_find_cli_packages_and_extra_packages(monkeypatch):
+    from startriage.config import StarTriageConfig
+    from startriage.sources.launchpad import triage as lp_triage
+    from startriage.sources.launchpad.models import LaunchpadTasks
+
+    captured: list[TeamConfig] = []
+
+    def fake_fetch(lp, team_cfg, filt, mode, update_filter, l1, l2):
+        captured.append(team_cfg)
+        return LaunchpadTasks([], lp, [], [], [])
+
+    monkeypatch.setattr(lp_triage, "connect_launchpad", lambda _cred: object())
+    monkeypatch.setattr(lp_triage, "fetch_bugs", fake_fetch)
+
+    cfg = StarTriageConfig(
+        team={
+            "srv": TeamConfig(
+                lp_team="ubuntu-server",
+                lp_todo_tag="server-todo",
+                lp_ignore_packages=["cloud-init", "curtin"],
+                lp_packages=["openssh"],
+            )
+        }
+    )
+
+    # -p/--package: packages-only, drops subscriptions and ignore list, works without a team
+    opts_only = TaskFilterOptions(
+        team=None,
+        start=D0,
+        end=D2,
+        recent_since=D1,
+        old_since=D0,
+        sources=frozenset(),
+        packages=("cloud-init", "systemd"),
+    )
+    await lp_find(cfg, opts_only, FetchMode.triage)
+    assert captured[-1].lp_team is None
+    assert captured[-1].lp_subscriptions == []
+    assert captured[-1].lp_packages == ["cloud-init", "systemd"]
+    assert captured[-1].lp_ignore_packages == []
+
+    # --extra-package: merges into team config and un-ignores explicitly requested package
+    opts_extra = TaskFilterOptions(
+        team="srv",
+        start=D0,
+        end=D2,
+        recent_since=D1,
+        old_since=D0,
+        sources=frozenset(),
+        extra_packages=("cloud-init", "openssh"),
+    )
+    await lp_find(cfg, opts_extra, FetchMode.triage)
+    assert captured[-1].lp_subscriptions == [LPSubscription.packages, LPSubscription.bugs]
+    assert captured[-1].lp_packages == ["openssh", "cloud-init"]
+    assert captured[-1].lp_ignore_packages == ["curtin"]
+
+    # --no-ignore-list: clears ignore list without mutating config.team
+    opts_no_ignore = TaskFilterOptions(
+        team="srv",
+        start=D0,
+        end=D2,
+        recent_since=D1,
+        old_since=D0,
+        sources=frozenset(),
+        ignore_disabled=True,
+    )
+    await lp_find(cfg, opts_no_ignore, FetchMode.triage)
+    assert captured[-1].lp_ignore_packages == []
+    assert cfg.get_team("srv").lp_ignore_packages == ["cloud-init", "curtin"]

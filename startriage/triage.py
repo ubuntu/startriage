@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 
-from .config import StarTriageConfig, UpdateFilter, resolve_team_name
+from .config import ConfigError, StarTriageConfig, UpdateFilter, resolve_team_name
 from .dates import parse_interval, triage_task_date_range
 from .output import FailedTriageResult, TriageResult
 from .source import FetchMode, TaskFilterOptions, TriageSource
@@ -31,17 +31,38 @@ def resolve_sources(
         result = set(SOURCES.values())
     else:
         result = set()
+        unknown: list[str] = []
         for raw in sources_arg.split(","):
             key = raw.strip().lower()
+            if not key:
+                continue
             if key in SOURCES:
                 result.add(SOURCES[key])
+            else:
+                unknown.append(key)
+        if unknown:
+            valid = ", ".join(SOURCES)
+            raise ConfigError(f"Unknown source(s): {', '.join(unknown)}. Available: {valid}")
     if source_filter is not None:
         result = {s for s in result if s.name in source_filter}
     return frozenset(result)
 
 
+def _parse_package_list(values: list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
+    if not values:
+        return ()
+    result: list[str] = []
+    for raw in values:
+        for part in raw.split(","):
+            pkg = part.strip()
+            if pkg:
+                result.append(pkg)
+    return tuple(dict.fromkeys(result))
+
+
 def build_filter(
     config: StarTriageConfig,
+    *,
     team: str | None = None,
     interval: str | None = None,
     triage_day: str | None = None,
@@ -51,10 +72,18 @@ def build_filter(
     flag_old: int = 30,
     show_expiration: bool = True,
     update_filter: UpdateFilter | None = None,
+    packages: list[str] | tuple[str, ...] | None = None,
+    extra_packages: list[str] | tuple[str, ...] | None = None,
+    ignore_disabled: bool = False,
 ) -> TaskFilterOptions:
     """Build filter options from CLI-style values; see ``startriage triage --help`` for their meaning."""
     if interval and triage_day:
         raise ValueError("interval and triage_day are mutually exclusive")
+
+    pkgs = _parse_package_list(packages)
+    extra_pkgs = _parse_package_list(extra_packages)
+    if pkgs and extra_pkgs:
+        raise ValueError("packages and extra_packages are mutually exclusive")
 
     if interval:
         start, end = parse_interval(interval)
@@ -63,15 +92,36 @@ def build_filter(
 
     now = datetime.now(timezone.utc)
 
+    # Ad-hoc package-only mode: no team required; default to launchpad unless sources were explicit.
+    if pkgs:
+        if team is not None:
+            resolved_team: str | None = team
+        else:
+            try:
+                resolved_team = resolve_team_name(None, config)
+            except KeyError:
+                resolved_team = None
+        effective_sources = (
+            resolve_sources(sources, source_filter)
+            if sources
+            else resolve_sources("launchpad", source_filter)
+        )
+    else:
+        resolved_team = resolve_team_name(team, config)
+        effective_sources = resolve_sources(sources, source_filter)
+
     return TaskFilterOptions(
-        team=resolve_team_name(team, config),
+        team=resolved_team,
         start=start,
         end=end,
         recent_since=now - timedelta(days=flag_recent),
         old_since=now - timedelta(days=flag_old),
-        sources=resolve_sources(sources, source_filter),
+        sources=effective_sources,
         show_expiration=show_expiration,
         update_filter=update_filter,
+        packages=pkgs,
+        extra_packages=extra_pkgs,
+        ignore_disabled=ignore_disabled,
     )
 
 
