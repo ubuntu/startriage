@@ -31,8 +31,10 @@ def _act(dt, by, whatchanged="cacti (Ubuntu): status", newvalue="In Progress"):
     return SimpleNamespace(datechanged=dt, person_link=_link(by), whatchanged=whatchanged, newvalue=newvalue)
 
 
-def _task(messages, activity):
-    return SimpleNamespace(bug=SimpleNamespace(messages=messages, activity=activity))
+def _task(messages, activity, reporter="reporter"):
+    return SimpleNamespace(
+        bug=SimpleNamespace(messages=messages, activity=activity, owner_link=_link(reporter))
+    )
 
 
 @pytest.mark.parametrize(
@@ -67,6 +69,20 @@ def _task(messages, activity):
 )
 def test_last_activity(messages, activity, expected):
     assert _fetch_last_activity(_task(messages, activity), {_link("member")}) == expected
+
+
+@pytest.mark.parametrize(
+    "reporter, last, ours",
+    [
+        ("member", "member", False),  # a member's own bug, or their answer, needs the rest of the team
+        ("member", "other", True),  # another member acted
+        ("stranger", "member", True),
+        ("stranger", "stranger", False),
+    ],
+)
+def test_reporter_never_counts_as_ours(reporter, last, ours):
+    task = _task([_msg(D1, reporter)], [_act(D2, last)], reporter=reporter)
+    assert _fetch_last_activity(task, {_link("member"), _link("other")}) == (D2, ours)
 
 
 def test_triage_omits_bug_with_only_ignored_activity():
