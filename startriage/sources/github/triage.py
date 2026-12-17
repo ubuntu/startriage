@@ -11,6 +11,7 @@ from typing import Any
 
 import aiohttp
 
+from ...actors import last_word_ours, passes_update_filter
 from ...config import StarTriageConfig, UpdateFilter
 from ...output import (
     Flag,
@@ -234,29 +235,17 @@ class GithubTriage(TriageResult):
 
 
 def _last_actor_ours(item: Issue | PullRequest, team_members: set[str] | None) -> bool | None:
-    """Whether the team had the last word, the latest comment or else the opening post.
-
-    The item's author never counts as the team, even if a member: a member's new item or reply
-    to a review still needs the rest of the team. Only another member's comment counts as ours.
-    None if unknown: no team members, or a deleted user.
-    """
-    last = item.latest_comment_author or item.author
-    if team_members is None or last is None:
-        return None
-    return last != item.author and last in team_members
+    """Whether the team had the last word, the latest comment or else the opening post."""
+    return last_word_ours(item.latest_comment_author or item.author, item.author, team_members)
 
 
 def _apply_update_filter(
     results: list[RepoResult], update_filter: UpdateFilter, team_members: set[str] | None
 ) -> None:
     """Drop items whose last actor doesn't match *update_filter*; keep those of unknown actor."""
-    if update_filter == UpdateFilter.all:
-        return
-    keep_ours = update_filter == UpdateFilter.ours
 
     def keep(item: Issue | PullRequest) -> bool:
-        ours = _last_actor_ours(item, team_members)
-        return ours is None or ours == keep_ours
+        return passes_update_filter(_last_actor_ours(item, team_members), update_filter)
 
     for r in results:
         r.prs = [p for p in r.prs if keep(p)]
