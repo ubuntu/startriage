@@ -9,10 +9,12 @@ from pathlib import Path
 
 from .config import (
     DEFAULT_USER_CONFIG,
+    NO_TEAM,
     AIProvider,
     ConfigError,
     StarTriageConfig,
     UpdateFilter,
+    init_user_config,
     load_config,
     update_user_config,
 )
@@ -23,7 +25,7 @@ from .savebugs import BugPersistor, SaveConfig
 from .source import TaskFilterOptions
 from .sources.github.auth import github_device_flow_login
 from .sources.launchpad.finder import connect_launchpad, login_launchpad
-from .triage import SOURCES, build_filter
+from .triage import SOURCES, build_filter, format_login_hint, unauthenticated_sources
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -37,7 +39,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "-t",
         "--team",
         metavar="TEAM",
-        help="Team name to triage (defaults to the only configured team, or general.default_team)",
+        help="Team config to use (defaults to general.default_team; use 'none' to apply no team config)",
     )
     parser.add_argument(
         "-c",
@@ -125,6 +127,26 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Mark bugs inactive for more than N days with `O` flag (default: %(default)s)",
     )
     taskfilter_p.add_argument("--no-ignore-list", action="store_true", help="Include ignored ubuntu packages")
+    pkg_exclusive_group = taskfilter_p.add_mutually_exclusive_group()
+    pkg_exclusive_group.add_argument(
+        "-p",
+        "--package",
+        action="append",
+        metavar="PKG[,PKG]",
+        help=(
+            "Query only these Launchpad source packages (repeatable or comma-separated); "
+            "works without a team config and defaults to -s launchpad"
+        ),
+    )
+    pkg_exclusive_group.add_argument(
+        "--extra-package",
+        action="append",
+        metavar="PKG[,PKG]",
+        help=(
+            "Additional Launchpad source packages to include alongside the team's or your subscriptions "
+            "(repeatable or comma-separated)"
+        ),
+    )
 
     # Shared parent parser for commands that can run the AI agent.
     ai_p = argparse.ArgumentParser(add_help=False)
@@ -219,26 +241,6 @@ GREEN = done
         metavar="DAYS",
         help="Minimum days of being stuck in proposed to be included in triage",
     )
-    pkg_exclusive_group = triage_p.add_mutually_exclusive_group()
-    pkg_exclusive_group.add_argument(
-        "-p",
-        "--package",
-        action="append",
-        metavar="PKG[,PKG]",
-        help=(
-            "Triage only these Launchpad source packages (repeatable or comma-separated); "
-            "works without a team config and defaults to -s launchpad"
-        ),
-    )
-    pkg_exclusive_group.add_argument(
-        "--extra-package",
-        action="append",
-        metavar="PKG[,PKG]",
-        help=(
-            "Additional Launchpad source packages to triage alongside the team's config "
-            "(repeatable or comma-separated)"
-        ),
-    )
     triage_p.set_defaults(func=_run_triage)
 
     # --- todo ---
@@ -282,7 +284,10 @@ GREEN = done
     config_setdefaults_p = config_sp.add_parser("set", help="Persist settings to config file")
     config_setdefaults_p.add_argument("--discourse-site", help="Discourse website base URL")
     config_setdefaults_p.add_argument("--discourse-categories", help="Discourse category (comma separated)")
-    config_setdefaults_p.add_argument("--default-team", help="Set general.default_team in config")
+    config_setdefaults_p.add_argument(
+        "--default-team",
+        help="Set general.default_team in config (use 'none' to clear)",
+    )
     config_setdefaults_p.add_argument(
         "--save-bugs-dir", metavar="PATH", help="Directory to track previous bugs in"
     )
@@ -344,6 +349,13 @@ GREEN = done
     config_ai_tools_p.add_argument("--enable", metavar="TOOL[,TOOL]", help="Enable these tools")
     config_ai_tools_p.add_argument("--disable", metavar="TOOL[,TOOL]", help="Disable these tools")
     config_ai_tools_p.set_defaults(func=_config_ai_tools)
+
+    # --- init ---
+    init_p = sp.add_parser(
+        "init",
+        help="Interactively set up a user config file and default team",
+    )
+    init_p.set_defaults(func=_run_init)
 
     # --- login ---
     login_p = sp.add_parser("login", help="Authorize startriage to access a service")
@@ -420,6 +432,9 @@ def main() -> None:
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(2)
+    except KeyError as exc:
+        print(f"error: {exc.args[0]}", file=sys.stderr)
+        sys.exit(2)
 
 
 async def _run() -> None:
@@ -431,6 +446,23 @@ async def _run() -> None:
     config = load_config(args.config)
 
     await args.func(args, config)
+
+
+def _check_unauthenticated_sources(
+    config: StarTriageConfig,
+    opts: TaskFilterOptions,
+    *,
+    explicit_sources: str | None,
+    source_filter: set[str] | None = None,
+) -> None:
+    """Without a team (no -t, -p, or -s), hint about unauthenticated sources or fail if none."""
+    if explicit_sources or opts.team is not None or opts.packages:
+        return
+    missing = unauthenticated_sources(config, opts, source_filter)
+    if not opts.sources:
+        raise ConfigError(format_login_hint(missing, none_logged_in=True))
+    if missing:
+        print(format_login_hint(missing), file=sys.stderr)
 
 
 async def _run_triage(args: argparse.Namespace, config: StarTriageConfig) -> None:
@@ -447,6 +479,7 @@ async def _run_triage(args: argparse.Namespace, config: StarTriageConfig) -> Non
         resolve_tools(config, args.config)
 
     filter = _filter_from_args(config, args)
+    _check_unauthenticated_sources(config, filter, explicit_sources=args.source)
 
     general = config.general
     if args.expire_level1 is not None:
@@ -496,10 +529,14 @@ async def _run_triage(args: argparse.Namespace, config: StarTriageConfig) -> Non
 
 
 async def _run_todo(args: argparse.Namespace, config: StarTriageConfig) -> None:
+    if args.subscribed and (args.package or args.extra_package):
+        raise ConfigError("--subscribed cannot be combined with -p/--package or --extra-package")
     if args.flag_recent is None and not args.subscribed:
         args.flag_recent = 6  # default flag-recent for todo mode
 
-    filter = _filter_from_args(config, args, source_filter={"launchpad", "github"})
+    todo_sources = {"launchpad", "github"}
+    filter = _filter_from_args(config, args, source_filter=todo_sources)
+    _check_unauthenticated_sources(config, filter, explicit_sources=args.source, source_filter=todo_sources)
 
     save_cfg = SaveConfig(
         savebugs_dir=Path(args.save_bugs_dir) if args.save_bugs_dir else config.general.savebugs_dir,
@@ -519,6 +556,10 @@ async def _run_todo(args: argparse.Namespace, config: StarTriageConfig) -> None:
 
     if print_fetch_errors(results):
         sys.exit(1)
+
+
+async def _run_init(args: argparse.Namespace, config: StarTriageConfig) -> None:
+    init_user_config(config, config_path=args.config)
 
 
 async def _run_login(args: argparse.Namespace, config: StarTriageConfig) -> None:
@@ -579,8 +620,15 @@ async def _run_analyze(args: argparse.Namespace, config: StarTriageConfig) -> No
 async def _set_config_settings(args: argparse.Namespace, _config: StarTriageConfig) -> None:
     updates: dict[str, dict] = {}
 
-    if args.default_team:
-        updates.setdefault("general", {})["default_team"] = args.default_team
+    if args.default_team is not None:
+        if not args.default_team:
+            raise ConfigError("default_team cannot be empty (use '--default-team none' to clear)")
+        if args.default_team.lower() == NO_TEAM:
+            val: str | None = None
+        else:
+            _config.get_team(args.default_team)
+            val = args.default_team
+        updates.setdefault("general", {})["default_team"] = val
     if args.discourse_site:
         updates.setdefault("general", {})["discourse_site"] = args.discourse_site
     if args.discourse_categories:

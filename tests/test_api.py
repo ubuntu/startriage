@@ -22,7 +22,12 @@ from startriage.sources.github.triage import GithubTriage
 from startriage.sources.launchpad.finder import LaunchpadAuthError, _NoAuthorization
 from startriage.sources.proposed.models import MigrationExcuse, ProposedMigrationData
 from startriage.sources.proposed.triage import ProposedMigrationTriage
-from startriage.triage import build_filter, fetch
+from startriage.triage import (
+    build_filter,
+    fetch,
+    format_login_hint,
+    unauthenticated_sources,
+)
 
 START = datetime(2026, 9, 28, tzinfo=timezone.utc)
 END = START + timedelta(days=1)
@@ -49,9 +54,47 @@ def config(tmp_path):
 
 def test_build_filter(config):
     opts = build_filter(config, interval="2026-09-28", sources="proposed,github")
-    assert opts.team == "ubuntu-server"
+    assert opts.team is None
     assert (opts.start, opts.end) == (START, END)
     assert {s.name for s in opts.sources} == {"proposed", "github"}
+
+
+def test_build_filter_no_team_uses_logged_in_sources(config, tmp_path, monkeypatch):
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    creds = tmp_path / "lp_creds"
+    config.general = config.general.model_copy(update={"lp_credentials_file": creds, "github_token": None})
+
+    # Neither logged in: empty source set + hint lists both commands
+    opts = build_filter(config, interval="2026-09-28")
+    assert opts.team is None
+    assert opts.sources == frozenset()
+    missing = unauthenticated_sources(config, opts)
+    assert [s.name for s in missing] == ["launchpad", "github"]
+    hint = format_login_hint(missing, none_logged_in=True)
+    assert "startriage login launchpad" in hint
+    assert "startriage login github" in hint
+    assert "startriage init" in hint
+
+    # Launchpad logged in, GitHub not: only launchpad selected, github hinted
+    creds.write_text("oauth-token")
+    opts = build_filter(config, interval="2026-09-28")
+    assert {s.name for s in opts.sources} == {"launchpad"}
+    missing = unauthenticated_sources(config, opts)
+    assert [s.name for s in missing] == ["github"]
+    assert "startriage login github" in format_login_hint(missing)
+
+    # Both logged in: both selected, no missing hint
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_test")
+    opts = build_filter(config, interval="2026-09-28")
+    assert {s.name for s in opts.sources} == {"launchpad", "github"}
+    assert unauthenticated_sources(config, opts) == []
+
+
+def test_build_filter_explicit_team(config):
+    opts = build_filter(config, team="ubuntu-server", interval="2026-09-28")
+    assert opts.team == "ubuntu-server"
+    assert len(opts.sources) == 4
 
 
 def test_build_filter_exclusive(config):
@@ -61,27 +104,26 @@ def test_build_filter_exclusive(config):
 
 def test_build_filter_packages_only(config):
     opts = build_filter(config, interval="2026-09-28", packages=["systemd, openssh", "systemd"])
+    assert opts.team is None
     assert opts.packages == ("systemd", "openssh")
     assert opts.extra_packages == ()
     assert {s.name for s in opts.sources} == {"launchpad"}
 
 
-def test_build_filter_packages_only_without_team(tmp_path):
-    # multiple teams configured and no default_team: -p still works without -t
-    p = tmp_path / "startriage.toml"
-    p.write_text('[team.a]\nlp_team = "a"\n[team.b]\nlp_team = "b"\n')
-    cfg = load_config(p)
-    opts = build_filter(cfg, interval="2026-09-28", packages=["openssh"])
-    assert opts.team is None
-    assert opts.packages == ("openssh",)
-    assert {s.name for s in opts.sources} == {"launchpad"}
-
-
-def test_build_filter_extra_packages(config):
-    opts = build_filter(config, interval="2026-09-28", extra_packages=["apparmor,linux"])
+def test_build_filter_extra_packages(config, tmp_path, monkeypatch):
+    opts = build_filter(
+        config, team="ubuntu-server", interval="2026-09-28", extra_packages=["apparmor,linux"]
+    )
+    assert opts.team == "ubuntu-server"
     assert opts.packages == ()
     assert opts.extra_packages == ("apparmor", "linux")
     assert len(opts.sources) == 4
+
+    # Without a team and with only GitHub logged in, --extra-package still includes Launchpad.
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_test")
+    config.general = config.general.model_copy(update={"lp_credentials_file": tmp_path / "missing"})
+    opts_no_team = build_filter(config, interval="2026-09-28", extra_packages=["apparmor"])
+    assert {s.name for s in opts_no_team.sources} == {"github", "launchpad"}
 
 
 def test_build_filter_unknown_source_raises(config):

@@ -13,7 +13,9 @@ from startriage.config import (
     AIProvider,
     ConfigError,
     LPSubscription,
+    init_user_config,
     load_config,
+    resolve_team_name,
     update_user_config,
 )
 
@@ -347,3 +349,78 @@ def test_lp_packages_ignore_overlap_error(tmp_path):
     )
     with pytest.raises(ConfigError, match="overlap: linux"):
         load_config(path)
+
+
+def test_resolve_team_name_none_without_default(tmp_path):
+    cfg = load_config(tmp_path / "nonexistent.toml")
+    assert resolve_team_name(None, cfg) is None
+    assert resolve_team_name("ubuntu-server", cfg) == "ubuntu-server"
+
+    cfg_with_default = load_config(_write_toml(tmp_path, '[general]\ndefault_team = "ubuntu-server"\n'))
+    assert resolve_team_name(None, cfg_with_default) == "ubuntu-server"
+    assert resolve_team_name("none", cfg_with_default) is None
+    assert resolve_team_name("NONE", cfg_with_default) is None
+    with pytest.raises(ConfigError, match="-t none"):
+        resolve_team_name("", cfg_with_default)
+    with pytest.raises(KeyError, match="bogus"):
+        resolve_team_name("bogus", cfg_with_default)
+
+
+def test_init_user_config_existing_team(tmp_path):
+    path = tmp_path / "startriage.toml"
+    cfg = load_config(path)
+    out: list[str] = []
+    written = init_user_config(cfg, config_path=path, ask=lambda _p: "1", say=out.append)
+    assert written == path
+    loaded = load_config(path)
+    assert loaded.general.default_team == "ubuntu-server"
+    assert any("upstream" in line for line in out)
+
+
+def test_init_user_config_new_team(tmp_path):
+    path = tmp_path / "startriage.toml"
+    cfg = load_config(path)
+    written = init_user_config(cfg, config_path=path, ask=lambda _p: "ubuntu-security", say=lambda _: None)
+    assert written == path
+    loaded = load_config(path)
+    assert loaded.general.default_team == "ubuntu-security"
+    assert "ubuntu-security" in loaded.team
+
+
+def test_init_user_config_no_default_team(tmp_path):
+    path = tmp_path / "startriage.toml"
+    cfg = load_config(path)
+    written = init_user_config(cfg, config_path=path, ask=lambda _p: "", say=lambda _: None)
+    assert written == path
+    loaded = load_config(path)
+    assert loaded.general.default_team is None
+
+    # Re-running init on an existing file with comments: blank Enter keeps it untouched (including comments)
+    path.write_text('# keep me\n[general]\ndefault_team = "ubuntu-server"\n', encoding="utf-8")
+    out: list[str] = []
+    assert init_user_config(load_config(path), config_path=path, ask=lambda _p: "", say=out.append) is None
+    assert "# keep me" in path.read_text(encoding="utf-8")
+    assert load_config(path).general.default_team == "ubuntu-server"
+    assert any("Existing configuration" in line for line in out)
+
+    # Picking the already-active default also leaves the file untouched
+    assert (
+        init_user_config(load_config(path), config_path=path, ask=lambda _p: "1", say=lambda _: None) is None
+    )
+    assert "# keep me" in path.read_text(encoding="utf-8")
+
+    # Answering "none" explicitly clears default_team
+    assert (
+        init_user_config(load_config(path), config_path=path, ask=lambda _p: "none", say=lambda _: None)
+        == path
+    )
+    assert load_config(path).general.default_team is None
+    assert "none" not in load_config(path).team
+
+    # Answering "none" when already unset leaves the file untouched
+    path.write_text("# still here\n[general]\n", encoding="utf-8")
+    assert (
+        init_user_config(load_config(path), config_path=path, ask=lambda _p: "none", say=lambda _: None)
+        is None
+    )
+    assert "# still here" in path.read_text(encoding="utf-8")

@@ -9,9 +9,10 @@ from typing import cast
 import pytest
 from launchpadlib.launchpad import Launchpad
 
-from startriage.config import ConfigError, LPSubscription, TeamConfig
+from startriage.config import LPSubscription, TeamConfig
 from startriage.source import FetchMode, TaskFilterOptions
 from startriage.sources.launchpad.finder import (
+    ACTIONABLE_BUG_STATUSES,
     _fetch_last_activity,
     _resolve_package_targets,
     _search_triage_tasks,
@@ -252,7 +253,7 @@ def test_package_search_only_skips_subscriptions_and_caches_resolution():
 
     result = fetch_bugs(
         cast(Launchpad, lp),
-        TeamConfig(lp_packages=["linux", "missing-pkg"]),
+        TeamConfig(lp_subscriptions=[], lp_packages=["linux", "missing-pkg"]),
         task_filter,
         FetchMode.triage,
         update_filter="theirs",
@@ -268,14 +269,29 @@ def test_package_search_only_skips_subscriptions_and_caches_resolution():
     assert "resolute:missing-pkg" not in lookup_counts
 
 
-def test_todo_without_tag_raises():
+def test_tagless_todo_uses_actionable_statuses_and_lp_me():
+    seen_kwargs: list[dict] = []
+    t1 = _fake_lp_task(20, "openssh", by="stranger")
+
+    def distro_search(**kwargs):
+        seen_kwargs.append(kwargs)
+        return [t1] if "structural_subscriber" in kwargs else []
+
+    me = SimpleNamespace(self_link=_link("me"), name="me")
     lp = SimpleNamespace(
-        distributions={"Ubuntu": SimpleNamespace(series_collection=[])},
+        distributions={
+            "Ubuntu": SimpleNamespace(
+                name="ubuntu",
+                series_collection=[],
+                searchTasks=distro_search,
+                getSeries=lambda *, name_or_version: SimpleNamespace(getPackageUploads=lambda **kwargs: []),
+            )
+        },
         people={},
-        me=SimpleNamespace(self_link=_link("me")),
+        me=me,
     )
     task_filter = TaskFilterOptions(
-        team="adhoc",
+        team=None,
         start=D0,
         end=D2,
         recent_since=D1,
@@ -283,8 +299,17 @@ def test_todo_without_tag_raises():
         sources=frozenset(),
         show_expiration=False,
     )
-    with pytest.raises(ConfigError, match="lp_todo_tag"):
-        fetch_bugs(cast(Launchpad, lp), TeamConfig(lp_packages=["linux"]), task_filter, FetchMode.todo, None)
+    result = fetch_bugs(cast(Launchpad, lp), TeamConfig(), task_filter, FetchMode.todo, None)
+    assert [t.number for t in result.tasks] == ["20"]
+    assert all(kw["status"] == ACTIONABLE_BUG_STATUSES for kw in seen_kwargs)
+    assert any(kw.get("structural_subscriber") is me for kw in seen_kwargs)
+    assert any(kw.get("bug_subscriber") is me for kw in seen_kwargs)
+
+    # todo --subscribed also works with lp.me when lp_team is unset
+    seen_kwargs.clear()
+    fetch_bugs(cast(Launchpad, lp), TeamConfig(), task_filter, FetchMode.subscribed, None)
+    assert seen_kwargs[0]["bug_subscriber"] is me
+    assert seen_kwargs[0]["tags"] == ["-bot-stop-nagging"]
 
 
 @pytest.mark.asyncio

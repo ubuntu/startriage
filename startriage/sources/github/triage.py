@@ -11,7 +11,7 @@ from typing import Any
 
 import aiohttp
 
-from ...config import StarTriageConfig, TeamConfig, UpdateFilter
+from ...config import StarTriageConfig, UpdateFilter
 from ...output import (
     Flag,
     Link,
@@ -24,8 +24,8 @@ from ...output import (
 )
 from ...savebugs import BugPersistor
 from ...source import FetchMode, TaskFilterOptions
-from .auth import get_github_token
-from .finder import _make_headers, fetch_repos, fetch_team_members
+from .auth import GitHubAuthError, get_github_token
+from .finder import _make_headers, fetch_repos, fetch_team_members, fetch_user_items
 from .models import GithubItemEntry, GitHubItemType, Issue, PullRequest, RepoResult
 
 logger = logging.getLogger(__name__)
@@ -43,6 +43,8 @@ class GithubTriage(TriageResult):
     old_since: datetime | None = None
     # logins whose activity counts as ours; None if unknown
     team_members: set[str] | None = None
+    # True when querying the logged-in user directly (no team config)
+    self_only: bool = False
 
     @property
     def had_updates(self) -> bool:
@@ -155,7 +157,10 @@ class GithubTriage(TriageResult):
                     case FetchMode.triage:
                         print("filter: recently updated", file=cfg.out)
                     case FetchMode.todo | FetchMode.subscribed:
-                        print("filter: todo label", file=cfg.out)
+                        if self.self_only:
+                            print("filter: assigned or review-requested", file=cfg.out)
+                        else:
+                            print("filter: todo label", file=cfg.out)
                     case _:
                         raise NotImplementedError
             case _:
@@ -222,7 +227,10 @@ class GithubTriage(TriageResult):
         return items
 
     def _is_external(self, entry: GithubItemEntry) -> bool:
-        return entry.item.state == "open" and _last_actor_ours(entry.item, self.team_members) is False
+        return (
+            entry.item.state == "open"
+            and _last_actor_ours(entry.item, self.team_members, self_only=self.self_only) is False
+        )
 
     async def to_dict(self) -> dict[str, Any]:
         return {
@@ -233,21 +241,33 @@ class GithubTriage(TriageResult):
         }
 
 
-def _last_actor_ours(item: Issue | PullRequest, team_members: set[str] | None) -> bool | None:
-    """Whether the team had the last word, the latest comment or else the opening post.
+def _last_actor_ours(
+    item: Issue | PullRequest,
+    team_members: set[str] | None,
+    *,
+    self_only: bool = False,
+) -> bool | None:
+    """Whether the team (or self when running without a team) had the last word.
 
-    The item's author never counts as the team, even if a member: a member's new item or reply
-    to a review still needs the rest of the team. Only another member's comment counts as ours.
+    With a team, the item's author never counts as the team, even if a member: a member's new
+    item or reply to a review still needs the rest of the team. Without a team (``self_only``),
+    the logged-in user's own post or reply means they are waiting on others (ours).
     None if unknown: no team members, or a deleted user.
     """
     last = item.latest_comment_author or item.author
     if team_members is None or last is None:
         return None
+    if self_only:
+        return last in team_members
     return last != item.author and last in team_members
 
 
 def _apply_update_filter(
-    results: list[RepoResult], update_filter: UpdateFilter, team_members: set[str] | None
+    results: list[RepoResult],
+    update_filter: UpdateFilter,
+    team_members: set[str] | None,
+    *,
+    self_only: bool = False,
 ) -> None:
     """Drop items whose last actor doesn't match *update_filter*; keep those of unknown actor."""
     if update_filter == UpdateFilter.all:
@@ -255,7 +275,7 @@ def _apply_update_filter(
     keep_ours = update_filter == UpdateFilter.ours
 
     def keep(item: Issue | PullRequest) -> bool:
-        ours = _last_actor_ours(item, team_members)
+        ours = _last_actor_ours(item, team_members, self_only=self_only)
         return ours is None or ours == keep_ours
 
     for r in results:
@@ -276,13 +296,7 @@ async def find(
     else:
         logger.debug("fetching github data through anonymous access")
 
-    team_config = config.get_team(filter.team) if filter.team is not None else TeamConfig()
     headers = _make_headers(token)
-
-    team_label_list = team_config.github_todo_labels
-    if team_label_list is None:
-        if team_config.lp_todo_tag:
-            team_label_list = [team_config.lp_todo_tag]
 
     if mode == FetchMode.triage:
         start = filter.start
@@ -290,6 +304,33 @@ async def find(
     else:
         start = None
         end = None
+
+    if filter.team is None:
+        if not token:
+            raise GitHubAuthError()
+        async with aiohttp.ClientSession(headers=headers) as session:
+            viewer_login, results = await fetch_user_items(session, mode, start, end)
+        team_members: set[str] | None = {viewer_login}
+        if mode == FetchMode.triage:
+            update_filter = filter.update_filter or config.general.triage_updates
+            _apply_update_filter(results, update_filter, team_members, self_only=True)
+        return GithubTriage(
+            start=start,
+            end=end,
+            results=results,
+            mode=mode,
+            recent_since=filter.recent_since,
+            old_since=filter.old_since,
+            team_members=team_members,
+            self_only=True,
+        )
+
+    team_config = config.get_team(filter.team)
+
+    team_label_list = team_config.github_todo_labels
+    if team_label_list is None:
+        if team_config.lp_todo_tag:
+            team_label_list = [team_config.lp_todo_tag]
 
     # Build list of (repo_name, labels) for batch fetching
     repo_specs: list[tuple[str, list[str] | None]] = []

@@ -45,10 +45,13 @@ def _triage_range_labels(opts: TaskFilterOptions) -> tuple[str, str, str]:
     return range_str, range_verbose, triage_task_note
 
 
-def _triage_target_label(opts: TaskFilterOptions, *, quote_team: bool = True) -> str:
+def _target_label(opts: TaskFilterOptions, *, quote_team: bool = True) -> str:
     if opts.packages:
         return f"packages {', '.join(opts.packages)}"
-    label = f"team {opts.team!r}" if quote_team else f"team {opts.team}"
+    if opts.team is not None:
+        label = f"team {opts.team!r}" if quote_team else f"team {opts.team}"
+    else:
+        label = "no team"
     if opts.extra_packages:
         label += f" + {', '.join(opts.extra_packages)}"
     return label
@@ -67,7 +70,7 @@ async def gather_triage(
     range_str, range_verbose, triage_task_note = _triage_range_labels(opts)
 
     if output_cfg.fmt == OutputFormat.TERMINAL:
-        print(f"Triage{range_str} for {_triage_target_label(opts)}", file=output_cfg.out)
+        print(f"Triage{range_str} for {_target_label(opts)}", file=output_cfg.out)
 
     if range_verbose:
         match output_cfg.fmt:
@@ -113,7 +116,7 @@ async def emit_triage_outputs(
             logging.info("Markdown written to %s", output_cfg.markdown_path)
 
         if output_cfg.html_path:
-            target = _triage_target_label(opts, quote_team=False)
+            target = _target_label(opts, quote_team=False)
             subtitle = target + (f", items updated {range_verbose}" if range_verbose else "")
             days = dict.fromkeys(d.isoformat() for d in (opts.start.date(), last_day(opts.end)))
             filename = "-".join(["triage", *days]) + ".md"
@@ -169,14 +172,14 @@ async def todo(
     mode = FetchMode.subscribed if subscribed else FetchMode.todo
 
     if output_cfg.fmt == OutputFormat.TERMINAL:
-        print(f"bug housekeeping for team {opts.team!r}\n", file=output_cfg.out)
+        print(f"bug housekeeping for {_target_label(opts)}\n", file=output_cfg.out)
 
     results = await _fetch_and_render(config, opts, mode, output_cfg)
 
     # before saving, which would make today's file the next compare file
     if output_cfg.html_path:
         persistor = output_cfg.bug_persistor
-        subtitle = f"team {opts.team}"
+        subtitle = _target_label(opts, quote_team=False)
         if persistor and persistor.compare_path:
             subtitle += f", compared with {persistor.compare_path.name}"
         filename = f"todo-{date.today().isoformat()}.md"

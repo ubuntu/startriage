@@ -10,23 +10,24 @@ snap install startriage
 uv sync && uv run startriage
 ```
 
-Authorize Launchpad and GitHub once:
+Authorize Launchpad and GitHub once, and optionally initialize a default team:
 
 ```bash
 startriage login launchpad
 startriage login github
+startriage init
 ```
 
 ## Quick Start
 
 ```bash
-# Daily triage for your default team (yesterday, or Fri–Sun on Monday)
+# Daily triage (using your default team, or logged-in accounts if no team is set)
 startriage triage
 
-# Triage for a different configured team
+# Triage for a specific configured team
 startriage -t my-team triage
 
-# Triage specific Launchpad source packages without a team config (or add to a team)
+# Triage or check todo for specific Launchpad source packages (or add to a team)
 startriage triage -p systemd,openssh
 startriage todo -p systemd,openssh
 startriage -t my-team triage --extra-package openldap
@@ -53,15 +54,17 @@ startriage -t my-team analyze --ai 2101234
 startriage triage --ai --html ~/triage.html
 ```
 
-Run `startriage --help` or `startriage <command> --help` (`triage`, `todo`, `analyze`, `config`, `login`) for all flags, interval formats, save/compare options, and the terminal bug-flags legend.
+Run `startriage --help` or `startriage <command> --help` (`triage`, `todo`, `analyze`, `init`, `config`, `login`) for all flags, interval formats, save/compare options, and the terminal bug-flags legend.
 
 ## Configuration
 
-`startriage` ships defaults for `ubuntu-server` in [defaults.toml](startriage/data/defaults.toml).
-Override them or add your own team in your user config file:
+`startriage` ships built-in team defaults in [defaults.toml](startriage/data/defaults.toml).
+Run `startriage init` to pick a default team or scaffold a new `[team.<name>]` section in your user config file (without a team, `triage` and `todo` query all logged-in sources using your own accounts — Launchpad subscriptions, GitHub involved/assigned/review-requested items — or the packages passed via `-p`):
 
 - Snap: `~/snap/startriage/current/.config/startriage.toml`
 - Otherwise: `~/.config/startriage.toml`
+
+Team configs can be shared with colleagues or contributed upstream to [defaults.toml](startriage/data/defaults.toml) — pull requests adding team configs are welcome.
 
 ```toml
 [general]
@@ -73,8 +76,8 @@ proposed_min_age = 4                     # days stuck in proposed before showing
 # lp_expire_level2_days = 180
 
 [team.my-team]
-lp_team = "ubuntu-desktop"               # Launchpad team slug
-lp_todo_tag = "desktop-todo"             # tag tracked by `todo`
+lp_team = "ubuntu-desktop"               # when specified, consider this team's Launchpad subscriptions
+lp_todo_tag = "desktop-todo"             # if specified, use a Launchpad tag for `todo` instead of bug status
 lp_discuss_tag = "desktop-discuss"       # optional: tag for ambiguous bugs
 lp_freezer_tag = "desktop-freezer"       # optional: deferred todo bucket
 lp_ignore_packages = ["linux", "linux-meta"]

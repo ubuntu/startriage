@@ -343,18 +343,17 @@ async def analyze_bug_specs(
     """Resolve user-supplied bug specs into WorkItems and run AI analysis."""
     team_config: TeamConfig | None = None
     team: frozenset[str] = frozenset()
-    if team_name is not None:
-        team_config = config.get_team(team_name)
+    if (resolved := resolve_team_name(team_name, config)) is not None:
+        team_config = config.get_team(resolved)
     else:
-        try:
-            team_config = config.get_team(resolve_team_name(None, config))
-        except KeyError:
-            logger.info("No default team: no activity counts as the team's")
+        logger.info("No team selected: using logged-in Launchpad user as 'ours'")
     payloads = await asyncio.to_thread(gather_user_bug_payloads, lp, bug_specs)
     if not payloads:
         return None
     if team_config is not None:
         team = await asyncio.to_thread(team_members, lp, team_config.lp_team)
+    else:
+        team = await asyncio.to_thread(team_members, lp, None)
     items = [work_item_from_payload(p) for p in payloads]
     return await analyze_work_items(
         config,

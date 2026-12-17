@@ -23,6 +23,15 @@ _GITHUB_ACCESS_TOKEN_URL = "https://github.com/login/oauth/access_token"
 _GITHUB_OAUTH_CLIENT_ID = "Ov23liTxvpRZsRUKCgXQ"
 
 
+class GitHubAuthError(RuntimeError):
+    """Raised when GitHub credentials are required (e.g. querying the logged-in user without a team)."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "GitHub credentials are missing; run 'startriage login github' (or set GH_TOKEN / GITHUB_TOKEN)."
+        )
+
+
 class GitHubRateLimitError(RuntimeError):
     """Raised when the GitHub API rate limit is exceeded."""
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tomllib
+from collections.abc import Callable
 from enum import StrEnum
 from importlib.resources import files
 from importlib.resources.abc import Traversable
@@ -310,10 +311,15 @@ def update_user_config(
     path = (config_path or DEFAULT_USER_CONFIG).expanduser()
     data = _load_toml(path)
 
-    # Shallow-merge each top-level section
+    # Shallow-merge each top-level section; None removes an existing key.
     for section, values in updates.items():
         if isinstance(values, dict):
-            data.setdefault(section, {}).update(values)
+            sec = data.setdefault(section, {})
+            for key, val in values.items():
+                if val is None:
+                    sec.pop(key, None)
+                else:
+                    sec[key] = val
         else:
             data[section] = values
 
@@ -384,22 +390,134 @@ def load_config(user_config_path: Path | None) -> StarTriageConfig:
         raise ConfigError(f"invalid config in {path}:\n{problems}") from exc
 
 
-def resolve_team_name(team_arg: str | None, config: StarTriageConfig) -> str:
-    """Determine which team to use.
+CONFIG_TEMPLATE_URL = "https://github.com/ubuntu/startriage#configuration"
+DEFAULTS_TOML_URL = "https://github.com/ubuntu/startriage/blob/main/startriage/data/defaults.toml"
+
+
+def _new_team_template(name: str) -> str:
+    """Minimal commented TOML block for a newly created team, generated from TeamConfig defaults."""
+    header = tomli_w.dumps({"team": {name: {}}}).strip().splitlines()[0]
+    sample = TeamConfig(lp_team=name, lp_todo_tag=f"{name}-todo", proposed_migration_teams=[name])
+    dumped = tomli_w.dumps(sample.model_dump(mode="json", exclude_none=True)).strip()
+    lines = [header, f"# See {DEFAULTS_TOML_URL} for a full example."]
+    for line in dumped.splitlines():
+        lines.append(f"# {line}")
+    return "\n".join(lines) + "\n"
+
+
+def init_user_config(
+    config: StarTriageConfig,
+    config_path: Path | None = None,
+    *,
+    ask: Callable[[str], str] = input,
+    say: Callable[[str], None] = print,
+) -> Path | None:
+    """Interactively pick or create a default team and write the user config file.
+
+    Returns the written path, or ``None`` if cancelled or left unchanged.
+    """
+    path = (config_path or DEFAULT_USER_CONFIG).expanduser()
+    exists = path.exists()
+    current = config.general.default_team
+    known = sorted(config.team)
+
+    if exists:
+        say(f"Existing configuration found at {path}.")
+        say("Updating it will rewrite the file and strip comments; other settings are preserved.")
+
+    say("Available teams:")
+    for i, name in enumerate(known, 1):
+        marker = " (current default)" if name == current else ""
+        say(f"  {i}. {name}{marker}")
+    if current is not None:
+        say(
+            f"Enter a number, a new team name, '{NO_TEAM}' to clear the default, "
+            f"or press Enter to keep {current!r}:"
+        )
+    else:
+        say(f"Enter a number to pick an existing team, a new team name, or press Enter/'{NO_TEAM}' for none:")
+
+    try:
+        raw = ask("Team: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        say("Cancelled, nothing saved.")
+        return None
+
+    team_name: str | None
+    if raw == "":
+        team_name = current
+        if exists:
+            say(f"Keeping existing configuration at {path} unchanged.")
+            return None
+    elif raw.lower() == NO_TEAM:
+        team_name = None
+    elif raw.isdigit() and 1 <= int(raw) <= len(known):
+        team_name = known[int(raw) - 1]
+    else:
+        team_name = raw
+
+    is_new = team_name is not None and team_name not in config.team
+    if exists:
+        if team_name == current and not is_new:
+            desc = repr(current) if current is not None else "unset"
+            say(f"Default team is already {desc}; leaving {path} unchanged.")
+            return None
+        update_user_config({"general": {"default_team": team_name}}, config_path=path)
+        if is_new and team_name is not None:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write("\n" + _new_team_template(team_name))
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [
+            f"# startriage user configuration — see {CONFIG_TEMPLATE_URL}",
+            f"# Built-in defaults and full reference: {DEFAULTS_TOML_URL}",
+            "",
+            "[general]",
+        ]
+        if team_name is not None:
+            lines.append(tomli_w.dumps({"default_team": team_name}).strip())
+        else:
+            lines.append('# default_team = "my-team"  # unset = no team config applied')
+        text = "\n".join(lines) + "\n"
+        if is_new and team_name is not None:
+            text += "\n" + _new_team_template(team_name)
+        path.write_text(text, encoding="utf-8")
+
+    say(f"\nConfiguration written to {path}")
+    if team_name is None:
+        say("No default team set — triage/todo will run without a team config (logged-in accounts or -p).")
+    elif is_new:
+        say(f"Added template section [team.{team_name}] — edit it to configure packages, tags, and sources.")
+    else:
+        say(f"Default team set to {team_name!r}.")
+    say(f"\nEdit {path} to customize settings; see the full reference at:\n  {CONFIG_TEMPLATE_URL}")
+    say(
+        "Team configs are easy to share with colleagues, and the startriage maintainers "
+        "welcome pull requests upstreaming team configs into defaults.toml."
+    )
+    return path
+
+
+NO_TEAM = "none"
+
+
+def resolve_team_name(team_arg: str | None, config: StarTriageConfig) -> str | None:
+    """Determine which team to use, or ``None`` when no team config is applied.
 
     Priority:
-    1. Explicit -t/--team argument
+    1. Explicit -t/--team argument (``"none"`` disables any configured default_team)
     2. general.default_team in config
-    3. If exactly one team is configured, use it automatically
+    3. ``None`` (no team config applied)
     """
-    if team_arg:
+    if team_arg is not None:
+        if team_arg.lower() == NO_TEAM:
+            return None
+        if not team_arg:
+            raise ConfigError("team name cannot be empty (use '-t none' for no team)")
+        config.get_team(team_arg)
         return team_arg
     default = config.general.default_team
-    if default:
+    if default and default.lower() != NO_TEAM:
+        config.get_team(default)
         return default
-    teams = list(config.team.keys())
-    if len(teams) == 1:
-        return teams[0]
-
-    available = ", ".join(sorted(teams)) or "(none)"
-    raise KeyError(f"Multiple teams configured; use -t to pick one: {available}")
+    return None

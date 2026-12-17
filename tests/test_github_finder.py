@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from startriage.config import StarTriageConfig, UpdateFilter
+from startriage.source import FetchMode, TaskFilterOptions
 from startriage.sources.github.auth import (
+    GitHubAuthError,
     GitHubRateLimitError,
     get_github_token,
     github_device_flow_login,
 )
-from startriage.sources.github.finder import _graphql
+from startriage.sources.github.finder import _graphql, fetch_user_items
+from startriage.sources.github.triage import find as github_find
 
 
 class TestGetGitHubToken:
@@ -260,3 +265,124 @@ class TestDeviceFlow:
                 with patch("asyncio.sleep", new=AsyncMock()):
                     with pytest.raises(RuntimeError, match="denied"):
                         await github_device_flow_login()
+
+
+def _gh_node(
+    typename: str,
+    repo: str,
+    number: int,
+    *,
+    author: str = "other",
+    comment_author: str | None = None,
+    updated: str = "2026-09-28T12:00:00Z",
+) -> dict:
+    comments = [{"updatedAt": updated, "author": {"login": comment_author}}] if comment_author else []
+    return {
+        "__typename": typename,
+        "number": number,
+        "title": f"{typename} #{number}",
+        "url": f"https://github.com/{repo}/issues/{number}",
+        "state": "OPEN",
+        "createdAt": "2026-09-20T00:00:00Z",
+        "updatedAt": updated,
+        "closedAt": None,
+        "lastEditedAt": updated,
+        "repository": {"nameWithOwner": repo, "url": f"https://github.com/{repo}"},
+        "author": {"login": author},
+        "labels": {"nodes": []},
+        "assignees": {"nodes": []},
+        "comments": {"nodes": comments},
+        "timelineItems": {"nodes": []},
+    }
+
+
+@pytest.mark.asyncio
+class TestNoTeamGitHub:
+    async def test_no_team_triage_searches_involved_and_review_requested_and_filters_self(self, monkeypatch):
+        start = datetime(2026, 9, 28, tzinfo=timezone.utc)
+        end = datetime(2026, 9, 29, tzinfo=timezone.utc)
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp_test")
+
+        seen_queries: list[str] = []
+
+        async def fake_graphql(_session, query, variables):
+            if "viewer {" in query:
+                return {"viewer": {"login": "alice"}}
+            q = variables["q"]
+            seen_queries.append(q)
+            if "involves:@me" in q:
+                return {
+                    "search": {
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": [
+                            None,  # GraphQL search can yield null nodes for inaccessible items
+                            _gh_node("Issue", "org/a", 1, author="alice"),  # ours -> dropped by theirs
+                            _gh_node("Issue", "org/a", 2, author="bob"),
+                            _gh_node("PullRequest", "org/b", 5, author="carol"),
+                        ],
+                    }
+                }
+            return {
+                "search": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [
+                        _gh_node("PullRequest", "org/b", 5, author="carol"),  # duplicate -> deduplicated
+                        _gh_node("PullRequest", "org/c", 7, author="dave"),
+                    ],
+                }
+            }
+
+        monkeypatch.setattr("startriage.sources.github.finder._graphql", fake_graphql)
+
+        opts = TaskFilterOptions(
+            team=None,
+            start=start,
+            end=end,
+            recent_since=start,
+            old_since=start,
+            sources=frozenset(),
+            update_filter=UpdateFilter.theirs,
+        )
+        triage = await github_find(StarTriageConfig(), opts, FetchMode.triage)
+        assert triage.self_only is True
+        assert triage.team_members == {"alice"}
+        assert any("involves:@me" in q for q in seen_queries)
+        assert any("review-requested:@me" in q for q in seen_queries)
+
+        by_repo = {r.repo: ([p.number for p in r.prs], [i.number for i in r.issues]) for r in triage.results}
+        # alice's own issue #1 filtered out as "ours"; PR #5 deduplicated across queries
+        assert by_repo == {"org/a": ([], [2]), "org/b": ([5], []), "org/c": ([7], [])}
+
+    async def test_no_team_todo_queries_assigned_and_review_requested(self, monkeypatch):
+        seen_queries: list[str] = []
+
+        async def fake_graphql(_session, query, variables):
+            if "viewer {" in query:
+                return {"viewer": {"login": "alice"}}
+            seen_queries.append(variables["q"])
+            if "assignee:@me" in variables["q"]:
+                nodes = [_gh_node("Issue", "org/a", 10, author="bob")]
+            else:
+                nodes = [_gh_node("PullRequest", "org/b", 20, author="carol")]
+            return {"search": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}
+
+        monkeypatch.setattr("startriage.sources.github.finder._graphql", fake_graphql)
+        login, results = await fetch_user_items(MagicMock(), FetchMode.todo, None, None)
+        assert login == "alice"
+        assert seen_queries == ["is:open assignee:@me", "is:open is:pr review-requested:@me"]
+        assert {r.repo for r in results} == {"org/a", "org/b"}
+
+    async def test_no_team_github_without_token_raises_auth_error(self, monkeypatch):
+        monkeypatch.delenv("GH_TOKEN", raising=False)
+        monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+        start = datetime(2026, 9, 28, tzinfo=timezone.utc)
+        opts = TaskFilterOptions(
+            team=None,
+            start=start,
+            end=start,
+            recent_since=start,
+            old_since=start,
+            sources=frozenset(),
+        )
+        with pytest.raises(GitHubAuthError, match="startriage login github"):
+            await github_find(StarTriageConfig(), opts, FetchMode.triage)

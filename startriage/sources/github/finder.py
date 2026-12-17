@@ -18,9 +18,7 @@ logger = logging.getLogger(__name__)
 
 _GH_GRAPHQL = "https://api.github.com/graphql"
 
-_ITEM_FIELDS = """\
-      pageInfo { hasNextPage endCursor }
-      nodes {
+_ITEM_NODE_FIELDS = """\
         number title url state createdAt updatedAt closedAt lastEditedAt
         author { login }
         labels(first: 20) { nodes { name } }
@@ -28,8 +26,13 @@ _ITEM_FIELDS = """\
         comments(last: 1) { nodes { updatedAt author { login } } }
         timelineItems(itemTypes: [REOPENED_EVENT], last: 1) {
           nodes { ... on ReopenedEvent { createdAt } }
-        }
-      }"""
+        }"""
+
+_ITEM_FIELDS = f"""\
+      pageInfo {{ hasNextPage endCursor }}
+      nodes {{
+{_ITEM_NODE_FIELDS}
+      }}"""
 
 
 def _make_headers(token: str | None) -> dict[str, str]:
@@ -88,6 +91,100 @@ query($org: String!, $team: String!, $after: String) {
     }
   }
 }"""
+
+
+_VIEWER_LOGIN_QUERY = "query { viewer { login } }"
+
+_SEARCH_NODE_FIELDS = f"""\
+        repository {{ nameWithOwner url }}
+{_ITEM_NODE_FIELDS}"""
+
+_USER_SEARCH_QUERY = f"""\
+query($q: String!, $after: String) {{
+  search(query: $q, type: ISSUE, first: 100, after: $after) {{
+    pageInfo {{ hasNextPage endCursor }}
+    nodes {{
+      __typename
+      ... on Issue {{
+{_SEARCH_NODE_FIELDS}
+      }}
+      ... on PullRequest {{
+{_SEARCH_NODE_FIELDS}
+      }}
+    }}
+  }}
+}}"""
+
+
+async def _search_user_items(
+    session: aiohttp.ClientSession,
+    queries: list[str],
+    mode: FetchMode,
+    start: datetime | None,
+    end: datetime | None,
+) -> list[RepoResult]:
+    """Run one or more GitHub issue/PR search queries and group deduplicated results by repo."""
+    by_repo: dict[str, tuple[dict[int, PullRequest], dict[int, Issue]]] = {}
+    for q in queries:
+        after = None
+        while True:
+            data = await _graphql(session, _USER_SEARCH_QUERY, {"q": q, "after": after})
+            conn = data["search"]
+            for node in conn.get("nodes") or []:
+                if not isinstance(node, dict):
+                    continue
+                typename = node.get("__typename")
+                repo_info = node.get("repository") or {}
+                repo_name = repo_info.get("nameWithOwner")
+                repo_url = repo_info.get("url") or (f"https://github.com/{repo_name}" if repo_name else "")
+                if not repo_name or typename not in ("Issue", "PullRequest"):
+                    continue
+                if typename == "PullRequest":
+                    item: Issue | PullRequest = PullRequest.from_graphql_node(node, repo_url)
+                else:
+                    item = Issue.from_graphql_node(node, repo_url)
+                if mode == FetchMode.triage:
+                    assert start is not None and end is not None
+                    if not _in_range(item.updated_at, start, end) or not _is_actionable(item, start, end):
+                        continue
+                prs, issues = by_repo.setdefault(repo_name, ({}, {}))
+                if isinstance(item, PullRequest):
+                    prs[item.number] = item
+                else:
+                    issues[item.number] = item
+            if not conn["pageInfo"]["hasNextPage"]:
+                break
+            after = conn["pageInfo"]["endCursor"]
+
+    return [
+        RepoResult(repo, list(prs.values()), list(issues.values())) for repo, (prs, issues) in by_repo.items()
+    ]
+
+
+async def fetch_user_items(
+    session: aiohttp.ClientSession,
+    mode: FetchMode,
+    start: datetime | None,
+    end: datetime | None,
+) -> tuple[str, list[RepoResult]]:
+    """Fetch GitHub items for the authenticated user (no team config); return ``(login, results)``.
+
+    - ``triage``: items involving ``@me`` or requesting ``@me``'s review in ``[start, end)``.
+    - ``todo`` / ``subscribed``: open items assigned to ``@me`` or requesting ``@me``'s review.
+    """
+    viewer_data = await _graphql(session, _VIEWER_LOGIN_QUERY, {})
+    login = viewer_data["viewer"]["login"]
+    if mode == FetchMode.triage:
+        assert start is not None and end is not None
+        since = start.strftime("%Y-%m-%dT%H:%M:%SZ")
+        until = end.strftime("%Y-%m-%dT%H:%M:%SZ")
+        window = f"updated:{since}..{until}"
+        queries = [f"involves:@me {window}", f"is:pr review-requested:@me {window}"]
+    else:
+        queries = ["is:open assignee:@me", "is:open is:pr review-requested:@me"]
+
+    results = await _search_user_items(session, queries, mode, start, end)
+    return login, results
 
 
 async def fetch_team_members(session: aiohttp.ClientSession, team: str) -> set[str] | None:

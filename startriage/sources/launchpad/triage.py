@@ -27,7 +27,7 @@ from ...output import (
 )
 from ...savebugs import BugPersistor
 from ...source import FetchMode, TaskFilterOptions
-from .finder import connect_launchpad, fetch_bugs, fetch_changelogs
+from .finder import ACTIONABLE_BUG_STATUSES, connect_launchpad, fetch_bugs, fetch_changelogs
 from .models import LaunchpadTasks, RenderContext, Task
 
 logger = logging.getLogger(__name__)
@@ -84,9 +84,15 @@ class LaunchpadTriage(TriageResult):
                     case FetchMode.triage:
                         print("filter: recently updated", file=cfg.out)
                     case FetchMode.todo:
-                        print(f"filter: tag={self.team_config.lp_todo_tag}", file=cfg.out)
+                        if todo_tags := [
+                            t for t in (self.team_config.lp_todo_tag, self.team_config.lp_freezer_tag) if t
+                        ]:
+                            print(f"filter: tag={', '.join(todo_tags)}", file=cfg.out)
+                        else:
+                            print(f"filter: status={', '.join(ACTIONABLE_BUG_STATUSES)}", file=cfg.out)
                     case FetchMode.subscribed:
-                        print(f"filter: subscribed={self.team_config.lp_team}", file=cfg.out)
+                        who = self.team_config.lp_team or "me"
+                        print(f"filter: subscribed={who}", file=cfg.out)
                     case _:
                         raise NotImplementedError(f"{self.mode!r}")
             case OutputFormat.MARKDOWN:
@@ -381,6 +387,8 @@ async def find(
                 "lp_subscriptions": [],
                 "lp_packages": list(filter.packages),
                 "lp_ignore_packages": [],
+                "lp_todo_tag": None if mode == FetchMode.todo else team_config.lp_todo_tag,
+                "lp_freezer_tag": None if mode == FetchMode.todo else team_config.lp_freezer_tag,
             }
         )
     elif filter.extra_packages:

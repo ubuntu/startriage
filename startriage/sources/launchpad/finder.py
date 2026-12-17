@@ -21,7 +21,7 @@ from launchpadlib.launchpad import Launchpad
 
 from startriage.source import TaskFilterOptions
 
-from ...config import ConfigError, LPSubscription, TeamConfig
+from ...config import LPSubscription, TeamConfig
 from ...source import FetchMode
 from .models import LaunchpadTasks, Task
 
@@ -45,6 +45,7 @@ POSSIBLE_BUG_STATUSES = [
 OPEN_BUG_STATUSES = ["New", "Confirmed", "Triaged", "In Progress", "Fix Committed"]
 NOWORK_BUG_STATUSES = ["Opinion", "Invalid", "Won't Fix", "Expired", "Fix Released"]
 TRACKED_BUG_STATUSES = [*OPEN_BUG_STATUSES, "Incomplete"]
+ACTIONABLE_BUG_STATUSES = ["Triaged", "In Progress", "Fix Committed"]
 
 PACKAGING_TASK_TAGS = [
     "needs-merge",
@@ -104,10 +105,21 @@ class _NoAuthorization(AuthorizeRequestTokenWithURL):
         )
 
 
+def default_credentials_file(credentials_file: Path | None = None) -> Path:
+    if credentials_file is not None:
+        return credentials_file
+    return platformdirs.user_data_path("startriage") / "lp_creds"
+
+
+def has_launchpad_credentials(credentials_file: Path | None = None) -> bool:
+    """Whether Launchpad credentials appear to be stored locally (without network access)."""
+    path = default_credentials_file(credentials_file)
+    return path.is_file() and path.stat().st_size > 0
+
+
 def connect_launchpad(credentials_file: Path | None = None, interactive: bool = False) -> Launchpad:
     """Log into Launchpad with stored credentials; *interactive* prompts on the terminal if needed."""
-    if credentials_file is None:
-        credentials_file = platformdirs.user_data_path("startriage") / "lp_creds"
+    credentials_file = default_credentials_file(credentials_file)
     credentials_file.parent.mkdir(parents=True, exist_ok=True)
     if _LP_REUSES_FOREIGN_CREDENTIALS:
         _discard_foreign_credentials(credentials_file)
@@ -363,9 +375,11 @@ def fetch_bugs(
         subscriber = lp.me
         team_user_links = {subscriber.self_link}
 
+    todo_tags = [t for t in (team_config.lp_todo_tag, team_config.lp_freezer_tag) if t]
+    uses_package_search = mode == FetchMode.triage or (mode == FetchMode.todo and not todo_tags)
     resolved_packages = (
         _resolve_package_targets(ubuntu, team_config.lp_packages)
-        if mode == FetchMode.triage and team_config.lp_packages
+        if uses_package_search and team_config.lp_packages
         else []
     )
 
@@ -383,17 +397,24 @@ def fetch_bugs(
 
         case FetchMode.todo:
             # A bug tagged both todo and freezer counts as todo (actionable).
-            tags = [t for t in (team_config.lp_todo_tag, team_config.lp_freezer_tag) if t]
-            if not tags:
-                raise ConfigError("todo mode requires lp_todo_tag (or lp_freezer_tag) in team config")
-            logger.debug("fetching todo tasks (tags %s)...", tags)
-            bugs_in_range = _search_tasks_all_series(
-                ubuntu,
-                tags=tags,
-                tags_combinator="Any",
-                status=TRACKED_BUG_STATUSES,
-            )
-            direct_subscriptions = set()
+            if todo_tags:
+                logger.debug("fetching todo tasks (tags %s)...", todo_tags)
+                bugs_in_range = _search_tasks_all_series(
+                    ubuntu,
+                    tags=todo_tags,
+                    tags_combinator="Any",
+                    status=TRACKED_BUG_STATUSES,
+                )
+                direct_subscriptions = set()
+            else:
+                logger.debug("fetching tagless todo tasks (statuses %s)...", ACTIONABLE_BUG_STATUSES)
+                bugs_in_range, direct_subscriptions = _search_triage_tasks(
+                    ubuntu,
+                    subscriber,
+                    team_config,
+                    resolved_packages,
+                    status=ACTIONABLE_BUG_STATUSES,
+                )
 
         case FetchMode.subscribed:
             logger.debug("fetching subscribed tasks (subscriber = %s)...", subscriber)
@@ -418,7 +439,7 @@ def fetch_bugs(
     for (bug_link, _), lp_task in bugs_in_range.items():
         src = _fast_target_name(lp_task)
         # todo-tagged and directly subscribed bugs are the team's own picks: no tag filter
-        keep = mode == FetchMode.todo or (bug_link, src) in direct_subscriptions
+        keep = (mode == FetchMode.todo and bool(todo_tags)) or (bug_link, src) in direct_subscriptions
         if not _wanted(team_config, src, lp_task, keep):
             continue
         last_date, is_ours = _last_activity(last_activity_cache, src, bug_link, lp_task, team_user_links)

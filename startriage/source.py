@@ -39,3 +39,10 @@ class TaskFilterOptions:
 class TriageSource:
     name: str
     find: Callable[[StarTriageConfig, TaskFilterOptions, FetchMode], Coroutine[Any, Any, TriageResult]]
+    # Login-capable sources usable without a team config define both fields.
+    login_command: str | None = None
+    is_logged_in: Callable[[StarTriageConfig], bool] | None = None
+
+    @property
+    def supports_no_team(self) -> bool:
+        return self.login_command is not None and self.is_logged_in is not None
