@@ -21,6 +21,7 @@ from launchpadlib.launchpad import Launchpad
 
 from startriage.source import TaskFilterOptions
 
+from ...actors import last_word_ours, passes_update_filter
 from ...config import TeamConfig
 from ...source import FetchMode
 from .models import LaunchpadTasks, Task
@@ -232,7 +233,8 @@ def _fetch_last_activity(task_obj, lp_user_links: set[str]) -> tuple[datetime | 
 
     Events in _LP_IGNORE_EVENTS are skipped: bot follow-ups neither hide who acted last
     nor make a bug look changed.
-    None person_link means an automated/system change — treated as external.
+    The bug's reporter drives it, so their activity never counts as the team's (see
+    actors.last_word_ours). None person_link means an automated/system change — treated as external.
     """
     bug = task_obj.bug
     candidates = [
@@ -247,7 +249,7 @@ def _fetch_last_activity(task_obj, lp_user_links: set[str]) -> tuple[datetime | 
         return None, False
 
     dt, person_link = max(candidates, key=lambda e: e[0])
-    return dt, person_link is not None and person_link in lp_user_links
+    return dt, last_word_ours(person_link, bug.owner_link, lp_user_links) is True
 
 
 async def fetch_changelogs(
@@ -357,11 +359,8 @@ def fetch_bugs(
             continue
 
         # Apply update filter (triage mode only)
-        if mode == FetchMode.triage and update_filter:
-            if update_filter == "theirs" and is_ours:
-                continue
-            if update_filter == "ours" and not is_ours:
-                continue
+        if mode == FetchMode.triage and not passes_update_filter(is_ours, update_filter):
+            continue
 
         task = Task(
             lp_task,
